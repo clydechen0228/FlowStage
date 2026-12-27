@@ -24,9 +24,12 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+const BUNDLED_CJK_FONT = path.resolve(process.cwd(), 'assets/fonts/wqy-zenhei.ttc');
 const FONT_CANDIDATES = [
+  BUNDLED_CJK_FONT,
   '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
   '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
+  '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
   '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
 ];
 const AVAILABLE_FONTS = FONT_CANDIDATES.filter((p) => existsSync(p));
@@ -41,7 +44,7 @@ export function renderSvgToPngBuffer(svg: string, width?: number): Buffer {
     font: {
       fontFiles: AVAILABLE_FONTS,
       loadSystemFonts: AVAILABLE_FONTS.length === 0,
-      defaultFontFamily: 'Noto Sans CJK SC',
+      defaultFontFamily: existsSync(BUNDLED_CJK_FONT) ? 'WenQuanYi Zen Hei' : 'Noto Sans CJK SC',
     },
   });
   return resvg.render().asPng();
@@ -192,11 +195,11 @@ export function renderStudioConceptPlatePng(opts: {
     <line x1="0" y1="${horizonY}" x2="${width}" y2="${horizonY}" stroke="${light}" stroke-opacity="0.1" stroke-width="1.5"/>
     ${focalArt}
     <rect x="48" y="${height - 178}" width="${width - 96}" height="126" rx="16" fill="#0b0f15" fill-opacity="0.72" stroke="${primary}" stroke-opacity="0.28" stroke-width="1.2"/>
-    <text x="76" y="${height - 134}" fill="${primary}" font-family="Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" letter-spacing="2">${escapeXml(opts.title.slice(0, 36))}</text>
+    <text x="76" y="${height - 134}" fill="${primary}" font-family="WenQuanYi Zen Hei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" letter-spacing="2">${escapeXml(opts.title.slice(0, 36))}</text>
     ${lines
       .map(
         (line, idx) =>
-          `<text x="76" y="${height - 96 + idx * 30}" fill="${light}" fill-opacity="0.86" font-family="Noto Sans CJK SC, sans-serif" font-size="21">${escapeXml(line)}</text>`,
+          `<text x="76" y="${height - 96 + idx * 30}" fill="${light}" fill-opacity="0.86" font-family="WenQuanYi Zen Hei, Noto Sans CJK SC, sans-serif" font-size="21">${escapeXml(line)}</text>`,
       )
       .join('')}
   </svg>`;
@@ -272,8 +275,8 @@ export function renderComicOverlayPng(opts: {
     fxLayer = `
       <rect x="${boxX}" y="${boxY}" width="${boxW}" height="96" rx="8" fill="#14110e" fill-opacity="0.86" stroke="#d4a359" stroke-width="2.5"/>
       <rect x="${boxX + 18}" y="${boxY + 22}" width="52" height="52" rx="4" fill="#b91c1c" stroke="#fca5a5" stroke-width="1.5"/>
-      <text x="${boxX + 44}" y="${boxY + 57}" text-anchor="middle" fill="#fef2f2" font-family="Noto Sans CJK SC, sans-serif" font-size="28" font-weight="800">宋</text>
-      <text x="${boxX + 92}" y="${boxY + 60}" fill="#f8ecd4" font-family="Noto Sans CJK SC, sans-serif" font-size="34" font-weight="800" letter-spacing="4">${escapeXml(text || '铁火入汴梁 · 漫剧')}</text>
+      <text x="${boxX + 44}" y="${boxY + 57}" text-anchor="middle" fill="#fef2f2" font-family="WenQuanYi Zen Hei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="800">宋</text>
+      <text x="${boxX + 92}" y="${boxY + 60}" fill="#f8ecd4" font-family="WenQuanYi Zen Hei, Noto Sans CJK SC, sans-serif" font-size="34" font-weight="800" letter-spacing="4">${escapeXml(text || '铁火入汴梁 · 漫剧')}</text>
     `;
   }
 
@@ -285,7 +288,7 @@ export function renderComicOverlayPng(opts: {
     const fill = isImpact ? '#fbbf24' : '#f8fafc';
     calloutLayer = `
       <rect x="${Math.round(width * 0.06)}" y="${ty - fontSize - 8}" width="${Math.min(width - 96, text.length * fontSize + 64)}" height="${fontSize + 28}" rx="10" fill="#090b10" fill-opacity="0.72" stroke="${isImpact ? '#ef4444' : '#d97706'}" stroke-width="2.5"/>
-      <text x="${Math.round(width * 0.06) + 28}" y="${ty}" fill="${fill}" font-family="Noto Sans CJK SC, sans-serif" font-size="${fontSize}" font-weight="900" letter-spacing="2">${escapeXml(text)}</text>
+      <text x="${Math.round(width * 0.06) + 28}" y="${ty}" fill="${fill}" font-family="WenQuanYi Zen Hei, Noto Sans CJK SC, sans-serif" font-size="${fontSize}" font-weight="900" letter-spacing="2">${escapeXml(text)}</text>
     `;
   }
 
