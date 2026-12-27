@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Resvg } from '@resvg/resvg-js';
 import { SEGMENT_CACHE_DIR } from './db';
-import { FFMPEG_BIN, FFPROBE_BIN } from './ffmpegBin';
+import { FFMPEG_BIN, FFPROBE_BIN, FFMPEG_SUPPORTS_XFADE } from './ffmpegBin';
 import {
   programDimensions,
   renderProgramFrameToSvg,
@@ -621,7 +621,7 @@ export async function composeMasterTimelineMp4(input: {
   const durations = input.shots.map((s) => Math.max(2, Math.min(30, Math.round(s.durationSec || 5))));
   const plannedTotal = durations.reduce((a, b) => a + b, 0);
   const transitions = input.shots.slice(0, -1).map((s) => mapExecutableTransition(s.transition));
-  const hasXfade = transitions.some((t) => t !== 'cut');
+  const hasXfade = FFMPEG_SUPPORTS_XFADE && transitions.some((t) => t !== 'cut');
 
   await mkdir(SEGMENT_CACHE_DIR, { recursive: true });
   const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-master-'));
@@ -801,30 +801,33 @@ export async function composeMasterTimelineMp4(input: {
     }
 
     const finalPath = path.join(work, 'master.mp4');
-    const args: string[] = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', visualPath];
     const vVol = Math.max(0, Math.min(2.0, input.voiceVolume ?? 1.0));
     const bVol = Math.max(0, Math.min(1.0, input.bgmVolume ?? 0.24));
-
     let audioFilter = '';
     if (voiceFile && bgmFile) {
-      args.push('-i', voiceFile, '-stream_loop', '-1', '-i', bgmFile);
       const duckedBgm = input.autoDucking ? bVol * 0.58 : bVol;
-      audioFilter = `[1:a]aresample=44100,volume=${vVol.toFixed(3)},apad[vo];[2:a]aresample=44100,volume=${duckedBgm.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[vo][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`;
+      audioFilter = `[1:a]aresample=44100,volume=${vVol.toFixed(3)},apad[vo];[2:a]aresample=44100,volume=${duckedBgm.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[vo][bgm]amix=inputs=2:duration=first:dropout_transition=0[aout]`;
     } else if (voiceFile) {
-      args.push('-i', voiceFile);
       audioFilter = `[1:a]aresample=44100,volume=${vVol.toFixed(3)},apad[aout]`;
     } else if (bgmFile) {
-      args.push('-stream_loop', '-1', '-i', bgmFile);
       audioFilter = `[1:a]aresample=44100,volume=${bVol.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[aout]`;
     } else {
-      args.push('-i', silenceFile);
       audioFilter = `[1:a]aresample=44100[aout]`;
     }
 
-    args.push('-map', '0:v:0', '-filter_complex', audioFilter, '-map', '[aout]');
+    const baseArgs = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', visualPath];
+    if (voiceFile && bgmFile) baseArgs.push('-i', voiceFile, '-stream_loop', '-1', '-i', bgmFile);
+    else if (voiceFile) baseArgs.push('-i', voiceFile);
+    else if (bgmFile) baseArgs.push('-stream_loop', '-1', '-i', bgmFile);
+    else baseArgs.push('-i', silenceFile);
+    baseArgs.push('-map', '0:v:0', '-filter_complex', audioFilter, '-map', '[aout]');
+
+    const tailArgs = ['-c:a', 'aac', '-b:a', '160k', '-t', String(plannedTotal), '-movflags', '+faststart', '-y', finalPath];
+
     if (srtFile) {
       const escapedSrt = srtFile.replace(/\\/g, '/').replace(/:/g, '\\:');
-      args.push(
+      const withSubs = [
+        ...baseArgs,
         '-vf',
         `subtitles='${escapedSrt}':force_style='FontName=Noto Sans CJK SC,FontSize=18,PrimaryColour=&H00F8FAFC,OutlineColour=&H000D1117,BorderStyle=3,Outline=1.6,Shadow=0,MarginV=28'`,
         '-c:v',
@@ -835,13 +838,16 @@ export async function composeMasterTimelineMp4(input: {
         input.highQuality ? '19' : '27',
         '-pix_fmt',
         'yuv420p',
-      );
+        ...tailArgs,
+      ];
+      try {
+        await execFileAsync(FFMPEG_BIN, withSubs, { timeout: 300000, maxBuffer: 16384 });
+      } catch {
+        await execFileAsync(FFMPEG_BIN, [...baseArgs, '-c:v', 'copy', ...tailArgs], { timeout: 300000, maxBuffer: 16384 });
+      }
     } else {
-      args.push('-c:v', 'copy');
+      await execFileAsync(FFMPEG_BIN, [...baseArgs, '-c:v', 'copy', ...tailArgs], { timeout: 300000, maxBuffer: 16384 });
     }
-
-    args.push('-c:a', 'aac', '-b:a', '160k', '-t', String(plannedTotal), '-movflags', '+faststart', '-y', finalPath);
-    await execFileAsync(FFMPEG_BIN, args, { timeout: 300000, maxBuffer: 16384 });
 
     const actualDuration = await probeMediaDuration(finalPath);
     const bytes = await readFile(finalPath);
