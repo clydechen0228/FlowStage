@@ -81,6 +81,34 @@ export interface ShotTake {
   notes?: string;
 }
 
+export type ComicEffectId =
+  | 'none'
+  | 'zoom_punch'
+  | 'screen_shake'
+  | 'speed_lines'
+  | 'ember_sparks'
+  | 'rain_noir'
+  | 'ink_flash'
+  | 'scroll_title';
+
+export const COMIC_EFFECT_OPTIONS: ReadonlyArray<{ id: ComicEffectId; label: string; desc: string }> = [
+  { id: 'none', label: '无特效 (标准电影)', desc: '保持常规电影运镜' },
+  { id: 'scroll_title', label: '古风卷轴章节卡', desc: '宋韵朱砂印章 + 卷轴大标题，适合开篇与转场' },
+  { id: 'rain_noir', label: '雨夜墨韵氛围', desc: '斜织雨丝 + 冷月闪光 + 暗角，适合历史悬疑夜戏' },
+  { id: 'zoom_punch', label: '漫剧急推冲击 (Zoom Punch)', desc: '快速推镜 + 放射状速度线，适合登场与反转' },
+  { id: 'screen_shake', label: '高燃震屏爆发 (Screen Shake)', desc: '高频震屏 + 冲击闪光，适合开火/碰撞/震惊时刻' },
+  { id: 'speed_lines', label: '漫画高速速度线', desc: '斜向疾驰线条 + 强追踪运镜，适合追击与拔刀' },
+  { id: 'ember_sparks', label: '战火火星硝烟', desc: '暖红火光 + 飞溅火星粒子，适合古战场与火器对决' },
+  { id: 'ink_flash', label: '水墨剑气闪击', desc: '豪放泼墨笔触 + 刀光高光，适合武侠/古风绝杀' },
+];
+
+export interface DialogueLine {
+  id: string;
+  speaker: string;
+  voiceId: string;
+  text: string;
+}
+
 export interface StoryboardShot {
   id: string;
   index: number;
@@ -97,6 +125,8 @@ export interface StoryboardShot {
   spokenVoiceover: string;
   onScreenText: string;
   soundEffect: string;
+  comicEffect?: ComicEffectId;
+  comicOverlayText?: string;
   artDirection?: ShotArtDirection;
   startFrameArtifactId?: string;
   endFrameArtifactId?: string;
@@ -113,7 +143,9 @@ export type MusicMoodId = 'cinematic' | 'nocturne' | 'pulse' | 'ambient432';
 export interface AudioProduction {
   voiceId: string;
   voiceStyle: string;
-  voiceMode: 'continuous' | 'per_shot';
+  voiceMode: 'continuous' | 'per_shot' | 'multi_cast';
+  voiceCast?: Record<string, string>;
+  dialogueScript?: DialogueLine[];
   voiceVolume: number; // 0..1.5
   bgmVolume: number; // 0..0.6
   autoDucking: boolean;
@@ -203,6 +235,11 @@ export interface BatchJobState {
 export interface StudioProject {
   id: string;
   title: string;
+  seriesId?: string;
+  seriesTitle?: string;
+  episodeNumber?: number;
+  previousEpisodeRecap?: string;
+  comicStyleMode?: boolean;
   genre: FilmGenre;
   aspectRatio: AspectRatio;
   targetDurationSec: number;

@@ -243,6 +243,7 @@ export async function invokeImageGeneration(input: {
     subtitle: string;
     paletteHex?: string[];
     seedIndex?: number;
+    comicStyle?: boolean;
   };
 }): Promise<{
   bytes: Buffer;
@@ -536,92 +537,101 @@ export async function invokeTtsOrNull(input: {
   const key = resolveModelKey(profile);
   const baseUrl = resolveModelUrl(profile);
 
-  return trackedModelCall('voice_narration', profile, async () => {
-    const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-tts-'));
-    try {
-      const mp3File = path.join(work, 'speech.mp3');
+  try {
+    return await trackedModelCall('voice_narration', profile, async () => {
+      const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-tts-'));
+      try {
+        const mp3File = path.join(work, 'speech.mp3');
 
-      if (profile.provider === 'openai_tts') {
-        const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/audio/speech');
-        const resp = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(key ? { Authorization: `Bearer ${key}` } : {}),
-          },
-          signal: AbortSignal.timeout(90000),
-          body: JSON.stringify({
-            model: profile.model,
-            input: input.text,
-            voice: input.voiceId || 'alloy',
-            response_format: 'mp3',
-          }),
-        });
-        if (!resp.ok) throw Object.assign(new Error(`OPENAI_TTS_HTTP_${resp.status}`), { status: resp.status });
-        await writeFile(mp3File, Buffer.from(await resp.arrayBuffer()));
-      } else if (profile.provider === 'vertex_tts') {
-        const resp = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${key}`,
-            'Content-Type': 'application/json',
-            ...(profile.gcpProject ? { 'X-Goog-User-Project': profile.gcpProject } : {}),
-          },
-          signal: AbortSignal.timeout(90000),
-          body: JSON.stringify({
-            input: { text: input.text },
-            voice: {
-              languageCode: profile.model.split('-').slice(0, 2).join('-') || 'cmn-CN',
-              name: profile.model,
+        if (profile.provider === 'openai_tts') {
+          const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/audio/speech');
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(key ? { Authorization: `Bearer ${key}` } : {}),
             },
-            audioConfig: { audioEncoding: 'MP3' },
-          }),
-        });
-        if (!resp.ok) throw Object.assign(new Error(`CHIRP_TTS_HTTP_${resp.status}`), { status: resp.status });
-        const body = (await resp.json()) as any;
-        if (!body?.audioContent) throw new Error('CHIRP_NO_AUDIO');
-        await writeFile(mp3File, Buffer.from(body.audioContent, 'base64'));
-      } else {
-        // Gemini 2.5 Flash Preview TTS (24kHz s16le PCM -> MP3 via FFmpeg)
-        const ai = new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
-        const voiceName = (input.voiceId || 'Aoede').replace(/^gemini:/i, '').split('-')[0] || 'Aoede';
-        const res = await ai.models.generateContent({
-          model: profile.model,
-          contents: input.text,
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
+            signal: AbortSignal.timeout(90000),
+            body: JSON.stringify({
+              model: profile.model,
+              input: input.text,
+              voice: input.voiceId || 'alloy',
+              response_format: 'mp3',
+            }),
+          });
+          if (!resp.ok) throw Object.assign(new Error(`OPENAI_TTS_HTTP_${resp.status}`), { status: resp.status });
+          await writeFile(mp3File, Buffer.from(await resp.arrayBuffer()));
+        } else if (profile.provider === 'vertex_tts') {
+          const resp = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${key}`,
+              'Content-Type': 'application/json',
+              ...(profile.gcpProject ? { 'X-Goog-User-Project': profile.gcpProject } : {}),
+            },
+            signal: AbortSignal.timeout(90000),
+            body: JSON.stringify({
+              input: { text: input.text },
+              voice: {
+                languageCode: profile.model.split('-').slice(0, 2).join('-') || 'cmn-CN',
+                name: profile.model,
+              },
+              audioConfig: { audioEncoding: 'MP3' },
+            }),
+          });
+          if (!resp.ok) throw Object.assign(new Error(`CHIRP_TTS_HTTP_${resp.status}`), { status: resp.status });
+          const body = (await resp.json()) as any;
+          if (!body?.audioContent) throw new Error('CHIRP_NO_AUDIO');
+          await writeFile(mp3File, Buffer.from(body.audioContent, 'base64'));
+        } else {
+          // Gemini TTS (24kHz s16le PCM -> MP3 via FFmpeg)
+          const ai = new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+          const voiceName = (input.voiceId || 'Aoede').replace(/^gemini:/i, '').split('-')[0] || 'Aoede';
+          const res = await ai.models.generateContent({
+            model: profile.model,
+            contents: input.text,
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
               },
             },
-          },
-        });
-        const inline = res.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData?.data)?.inlineData;
-        if (!inline?.data) throw new Error('GEMINI_TTS_NO_AUDIO');
-        const pcmPath = path.join(work, 'raw.pcm');
-        await writeFile(pcmPath, Buffer.from(inline.data, 'base64'));
-        await execFileAsync(
-          FFMPEG_BIN,
-          ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', pcmPath, '-c:a', 'libmp3lame', '-b:a', '160k', '-y', mp3File],
-          { timeout: 30000 },
-        );
-      }
+          });
+          const inline = res.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData?.data)?.inlineData;
+          if (!inline?.data) throw new Error('GEMINI_TTS_NO_AUDIO');
+          const pcmPath = path.join(work, 'raw.pcm');
+          await writeFile(pcmPath, Buffer.from(inline.data, 'base64'));
+          await execFileAsync(
+            FFMPEG_BIN,
+            ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', pcmPath, '-c:a', 'libmp3lame', '-b:a', '160k', '-y', mp3File],
+            { timeout: 30000 },
+          );
+        }
 
-      const durationSec = await probeMediaDuration(mp3File);
-      const bytes = await readFile(mp3File);
-      const srt = buildSrtFromSentences(input.text, durationSec);
-      return {
-        bytes,
-        durationSec,
-        srt,
-        model: profile.model,
-        sourceMode: 'live_ai' as const,
-      };
-    } finally {
-      await rm(work, { recursive: true, force: true });
+        const durationSec = await probeMediaDuration(mp3File);
+        const bytes = await readFile(mp3File);
+        const srt = buildSrtFromSentences(input.text, durationSec);
+        return {
+          bytes,
+          durationSec,
+          srt,
+          model: profile.model,
+          sourceMode: 'live_ai' as const,
+        };
+      } finally {
+        await rm(work, { recursive: true, force: true });
+      }
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/\b(429|403|404|503)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED|UNAVAILABLE/i.test(msg)) {
+      console.warn('[TTS] Quota/availability fallback to local guide cadence:', msg.slice(0, 180));
+      return null;
     }
-  });
+    throw err;
+  }
 }
 
 export async function invokeMusicGeneration(input: {
@@ -719,40 +729,49 @@ export async function invokeMusicGeneration(input: {
 
     // Scentora AI Studio Lyria 3 Clip (lyria-3-clip-preview) & Lyria 3.5 (lyria-3.5) via interactions.create
     if (profile.provider === 'lyria_music' && key) {
-      return trackedModelCall(feature, profile, async () => {
-        const ai = new GoogleGenAI({
-          apiKey: key,
-          httpOptions: {
-            timeout: input.lengthMode === 'full' ? 300_000 : 120_000,
-            ...(baseUrl ? { baseUrl } : {}),
-          },
-        });
-        const response = await (ai as any).interactions.create({
-          model: profile.model,
-          input: input.prompt,
-        });
-        const encoded = response?.output_audio?.data;
-        if (response?.status !== 'completed' || !encoded) {
-          throw Object.assign(new Error('GEMINI_MUSIC_NO_AUDIO'), { code: 'GEMINI_MUSIC_NO_AUDIO' });
-        }
-        const bytes = Buffer.from(encoded, 'base64');
-        const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-lyria3-'));
-        try {
-          const mp3Path = path.join(work, 'lyria.mp3');
-          await writeFile(mp3Path, bytes);
-          const durationSec = await probeMediaDuration(mp3Path);
-          const lyrics = typeof response.output_text === 'string' ? response.output_text.trim().slice(0, 4000) : '';
-          return {
-            bytes,
-            durationSec,
-            lyrics: lyrics || undefined,
+      try {
+        return await trackedModelCall(feature, profile, async () => {
+          const ai = new GoogleGenAI({
+            apiKey: key,
+            httpOptions: {
+              timeout: input.lengthMode === 'full' ? 300_000 : 120_000,
+              ...(baseUrl ? { baseUrl } : {}),
+            },
+          });
+          const response = await (ai as any).interactions.create({
             model: profile.model,
-            sourceMode: 'live_ai' as const,
-          };
-        } finally {
-          await rm(work, { recursive: true, force: true });
+            input: input.prompt,
+          });
+          const encoded = response?.output_audio?.data;
+          if (response?.status !== 'completed' || !encoded) {
+            throw Object.assign(new Error('GEMINI_MUSIC_NO_AUDIO'), { code: 'GEMINI_MUSIC_NO_AUDIO' });
+          }
+          const bytes = Buffer.from(encoded, 'base64');
+          const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-lyria3-'));
+          try {
+            const mp3Path = path.join(work, 'lyria.mp3');
+            await writeFile(mp3Path, bytes);
+            const durationSec = await probeMediaDuration(mp3Path);
+            const lyrics = typeof response.output_text === 'string' ? response.output_text.trim().slice(0, 4000) : '';
+            return {
+              bytes,
+              durationSec,
+              lyrics: lyrics || undefined,
+              model: profile.model,
+              sourceMode: 'live_ai' as const,
+            };
+          } finally {
+            await rm(work, { recursive: true, force: true });
+          }
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (/\b(429|403|404|503)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED|UNAVAILABLE/i.test(msg)) {
+          console.warn('[MusicGen] Quota/availability fallback to procedural score:', msg.slice(0, 180));
+        } else {
+          throw err;
         }
-      });
+      }
     }
   }
 

@@ -17,9 +17,11 @@ import {
 } from 'lucide-react';
 import {
   CAMERA_CONTROLS,
+  COMIC_EFFECT_OPTIONS,
   musicEnergies,
   musicStyles,
   type BatchJobState,
+  type ComicEffectId,
   type MusicEnergy,
   type MusicLengthMode,
   type MusicMoodId,
@@ -427,6 +429,35 @@ export const ProductionStage: React.FC<{
                 </div>
               )}
 
+              {/* 2.5D Dynamic Comic FX Controls (漫剧特效与花字) */}
+              <div className="grid-2">
+                <label className="field-label">
+                  漫剧 2.5D 动态特效 (速度线 / 震屏 / 急推 / 卷轴)
+                  <select
+                    id="select-shot-comic-fx"
+                    className="select"
+                    value={shot.comicEffect || 'none'}
+                    onChange={(e) => updateShotField({ comicEffect: e.target.value as ComicEffectId })}
+                  >
+                    {COMIC_EFFECT_OPTIONS.map((fx) => (
+                      <option key={fx.id} value={fx.id}>
+                        {fx.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field-label">
+                  漫剧画面情绪花字 / 章节标题（渲染时叠加至画面）
+                  <input
+                    id="input-shot-comic-text"
+                    className="input"
+                    placeholder="例如：轰——！ / 卷一 · 铁火入汴梁"
+                    value={shot.comicOverlayText || ''}
+                    onChange={(e) => updateShotField({ comicOverlayText: e.target.value })}
+                  />
+                </label>
+              </div>
+
               {/* Compiled Google Flow Veo 3.1 Prompt Editor */}
               <label className="field-label">
                 Google Flow / Veo 3.1 编译提示词（已自动融合 Ingredients 外貌与机位参数，可手工微调）
@@ -519,7 +550,21 @@ export const ProductionStage: React.FC<{
 
             <div className="grid-2">
               <label className="field-label">
-                口播音色 (Gemini / Chirp 3)
+                配音模式（支持漫剧多角色分声线）
+                <select
+                  id="select-voice-mode"
+                  className="select"
+                  value={project.audio.voiceMode || 'continuous'}
+                  onChange={(e) =>
+                    updateAudio({ voiceMode: e.target.value as 'continuous' | 'per_shot' | 'multi_cast' })
+                  }
+                >
+                  <option value="continuous">单声线连续旁白</option>
+                  <option value="multi_cast">漫剧多角色分声线 (旁白/主角/配角)</option>
+                </select>
+              </label>
+              <label className="field-label">
+                主旁白音色 (Gemini / Chirp 3)
                 <select
                   className="select"
                   value={project.audio.voiceId}
@@ -529,20 +574,20 @@ export const ProductionStage: React.FC<{
                   <option value="Kore">Kore · 清澈知性叙述</option>
                   <option value="Charon">Charon · 沉稳磁性男声</option>
                   <option value="Puck">Puck · 灵动年轻声线</option>
-                  <option value="Fenrir">Fenrir · 深沉纪录片男声</option>
+                  <option value="Fenrir">Fenrir · 深沉武将/纪录片男声</option>
                 </select>
               </label>
-              <label className="field-label" style={{ justifyContent: 'flex-end' }}>
-                <span className="row-wrap" style={{ cursor: 'pointer', paddingBottom: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={autoFitTts}
-                    onChange={(e) => setAutoFitTts(e.target.checked)}
-                  />
-                  按实测语音时长自动对齐分镜
-                </span>
-              </label>
             </div>
+            <label className="field-label" style={{ marginTop: -4 }}>
+              <span className="row-wrap" style={{ cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={autoFitTts}
+                  onChange={(e) => setAutoFitTts(e.target.checked)}
+                />
+                按实测语音时长自动对齐分镜
+              </span>
+            </label>
 
             <button
               id="btn-gen-narration"

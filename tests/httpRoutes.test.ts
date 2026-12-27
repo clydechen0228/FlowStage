@@ -55,7 +55,7 @@ describe('FlowStage Express HTTP API Routes', () => {
     const projectsRes = await fetch(`${baseUrl}/api/projects`);
     expect(projectsRes.status).toBe(200);
     const { items } = await projectsRes.json();
-    const pid = items[0].id;
+    const pid = items.find((p: any) => p.id === 'proj_quiet_frame')?.id || items[0].id;
 
     const ingRes = await fetch(`${baseUrl}/api/projects/${pid}/ingredients/ing_char_lin/image`, {
       method: 'POST',
@@ -142,4 +142,44 @@ describe('FlowStage Express HTTP API Routes', () => {
     expect(mp4Res.status).toBe(200);
     expect(mp4Res.headers.get('content-type')).toBe('video/mp4');
   }, 100_000);
+
+  it('supports 60s Song Dynasty comic drama, 2.5D FX, multi-cast TTS, and Series next-episode inheritance', async () => {
+    const ep1Res = await fetch(`${baseUrl}/api/projects/proj_song_ep1`);
+    expect(ep1Res.status).toBe(200);
+    const { project: ep1 } = await ep1Res.json();
+    expect(ep1.targetDurationSec).toBe(60);
+    expect(ep1.storyboard.length).toBe(10);
+    expect(ep1.comicStyleMode).toBe(true);
+    expect(ep1.audio.voiceMode).toBe('multi_cast');
+
+    // Render Shot 7 (screen_shake + comic overlay)
+    const takeRes = await fetch(`${baseUrl}/api/projects/proj_song_ep1/shots/6/take`, { method: 'POST' });
+    expect(takeRes.status).toBe(200);
+    const takeBody = await takeRes.json();
+    expect(takeBody.take.artifactId).toMatch(/^media_/);
+
+    // Synthesize 4-speaker multi-cast narration track
+    const ttsRes = await fetch(`${baseUrl}/api/projects/proj_song_ep1/audio/narration`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoFitTimeline: false }),
+    });
+    expect(ttsRes.status).toBe(200);
+    const ttsBody = await ttsRes.json();
+    expect(ttsBody.project.audio.srtSubtitles).toContain('【林默】');
+    expect(ttsBody.project.audio.srtSubtitles).toContain('【周铁山】');
+
+    // Create Episode 2 inheriting Series Bible ingredients & Episode 1 recap
+    const ep2Res = await fetch(`${baseUrl}/api/projects/proj_song_ep1/next-episode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(ep2Res.status).toBe(200);
+    const ep2 = await ep2Res.json();
+    expect(ep2.seriesId).toBe('series_iron_song');
+    expect(ep2.episodeNumber).toBe(2);
+    expect(ep2.screenplay.ingredients.length).toBe(4);
+    expect(ep2.previousEpisodeRecap).toContain('第1集前情提要');
+  }, 90_000);
 });

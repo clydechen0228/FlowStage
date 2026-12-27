@@ -16,6 +16,7 @@ import {
 import type {
   AspectRatio,
   CameraMotionId,
+  ComicEffectId,
   MusicMoodId,
   ShotTransition,
   StoryboardShot,
@@ -80,12 +81,15 @@ export function renderStudioConceptPlatePng(opts: {
   subtitle: string;
   paletteHex?: string[];
   seedIndex?: number;
+  comicStyle?: boolean;
 }): Buffer {
   const { width, height } = dimensionsForAspect(opts.aspect);
   const swatches =
     opts.paletteHex && opts.paletteHex.length >= 3
       ? opts.paletteHex
-      : ['#0d131a', '#d98a3c', '#58b79c', '#f3ead8'];
+      : opts.comicStyle
+        ? ['#0f1117', '#d9483b', '#f0a538', '#f5ebd6']
+        : ['#0d131a', '#d98a3c', '#58b79c', '#f3ead8'];
   const bg = swatches[0] || '#0d131a';
   const primary = swatches[1] || '#d98a3c';
   const secondary = swatches[2] || '#58b79c';
@@ -98,7 +102,38 @@ export function renderStudioConceptPlatePng(opts: {
   const lines = wrapTextLines(opts.subtitle, opts.aspect === '16:9' ? 36 : 20, 2);
 
   let focalArt = '';
-  if (opts.kind === 'character') {
+  if (opts.comicStyle) {
+    // Rich Song-Dynasty / Guoman ink-wash & dramatic comic panel silhouette art
+    const moonX = Math.round(width * (0.2 + ((seed * 19) % 58) / 100));
+    const moonY = Math.round(height * 0.24);
+    const roofX = Math.round(width * 0.14);
+    const roofY = Math.round(height * 0.56);
+    const sparks = Array.from({ length: 16 }, (_, i) => {
+      const sx = (i * 113 + seed * 53) % width;
+      const sy = Math.round(height * 0.18) + ((i * 71 + seed * 37) % Math.round(height * 0.55));
+      const r = 1.5 + (i % 4);
+      return `<circle cx="${sx}" cy="${sy}" r="${r}" fill="${i % 2 === 0 ? secondary : primary}" fill-opacity="0.72"/>`;
+    }).join('');
+    focalArt = `
+      <!-- Ink-wash Song Dynasty mountains & glowing blood/amber moon -->
+      <circle cx="${moonX}" cy="${moonY}" r="${Math.round(Math.min(width, height) * 0.14)}" fill="${primary}" fill-opacity="0.28"/>
+      <circle cx="${moonX}" cy="${moonY}" r="${Math.round(Math.min(width, height) * 0.085)}" fill="${light}" fill-opacity="0.82"/>
+      <path d="M 0 ${horizonY + 40} Q ${Math.round(width * 0.22)} ${horizonY - 120} ${Math.round(width * 0.48)} ${horizonY - 20} T ${width} ${horizonY - 70} L ${width} ${height} L 0 ${height} Z" fill="#13161f" fill-opacity="0.88"/>
+      <path d="M 0 ${horizonY + 70} Q ${Math.round(width * 0.35)} ${horizonY - 50} ${Math.round(width * 0.72)} ${horizonY + 10} T ${width} ${horizonY - 10} L ${width} ${height} L 0 ${height} Z" fill="#0b0d13" fill-opacity="0.95"/>
+      <!-- Curved Song Dynasty pagoda eaves silhouette -->
+      <path d="M ${roofX - 60} ${roofY} Q ${roofX + 60} ${roofY - 38} ${roofX + 190} ${roofY - 58} Q ${roofX + 310} ${roofY - 34} ${roofX + 410} ${roofY} L ${roofX + 360} ${roofY + 24} L ${roofX} ${roofY + 24} Z" fill="#090b10" stroke="${secondary}" stroke-opacity="0.45" stroke-width="2"/>
+      <rect x="${roofX + 42}" y="${roofY + 24}" width="270" height="160" fill="#0c0e14" stroke="${primary}" stroke-opacity="0.25" stroke-width="1.5"/>
+      <!-- Glowing Song lantern -->
+      <circle cx="${roofX + 178}" cy="${roofY + 58}" r="16" fill="${primary}" fill-opacity="0.9"/>
+      <circle cx="${roofX + 178}" cy="${roofY + 58}" r="54" fill="${primary}" fill-opacity="0.22"/>
+      <!-- Hero / Warrior dramatic rim-lit silhouette -->
+      <path d="M ${cx - 88} ${height} L ${cx - 56} ${cy + 26} Q ${cx} ${cy - 4} ${cx + 58} ${cy + 28} L ${cx + 96} ${height} Z" fill="#0d1118" stroke="${secondary}" stroke-width="2.4" stroke-opacity="0.82"/>
+      <circle cx="${cx}" cy="${cy - 18}" r="42" fill="#10151e" stroke="${light}" stroke-width="2" stroke-opacity="0.78"/>
+      <!-- Tactical beam / spear slash accent -->
+      <polygon points="${cx + 26},${cy + 20} ${width},${cy - 95} ${width},${cy + 85}" fill="${light}" fill-opacity="0.11"/>
+      ${sparks}
+    `;
+  } else if (opts.kind === 'character') {
     // Cinematic rim-lit portrait silhouette & key light halo
     focalArt = `
       <circle cx="${cx}" cy="${cy - 36}" r="${Math.round(Math.min(width, height) * 0.24)}" fill="url(#rimGlow)" opacity="0.85"/>
@@ -164,6 +199,109 @@ export function renderStudioConceptPlatePng(opts: {
           `<text x="76" y="${height - 96 + idx * 30}" fill="${light}" fill-opacity="0.86" font-family="Noto Sans CJK SC, sans-serif" font-size="21">${escapeXml(line)}</text>`,
       )
       .join('')}
+  </svg>`;
+
+  return renderSvgToPngBuffer(svg, width);
+}
+
+/**
+ * Generates a transparent RGBA 2.5D Comic FX overlay (speed lines, Song scroll title, rain, embers, ink flash, impact SFX)
+ * composited on top of moving camera shots in FFmpeg.
+ */
+export function renderComicOverlayPng(opts: {
+  aspect: AspectRatio;
+  effect: ComicEffectId;
+  overlayText?: string;
+}): Buffer {
+  const { width, height } = dimensionsForAspect(opts.aspect);
+  const cx = Math.round(width / 2);
+  const cy = Math.round(height / 2);
+  const text = (opts.overlayText || '').trim().slice(0, 26);
+
+  let fxLayer = '';
+
+  if (opts.effect === 'zoom_punch' || opts.effect === 'screen_shake') {
+    const rays = Array.from({ length: 36 }, (_, i) => {
+      const ang = (i / 36) * Math.PI * 2;
+      const rInner = Math.round(Math.min(width, height) * (opts.effect === 'screen_shake' ? 0.34 : 0.42));
+      const rOuter = Math.round(Math.max(width, height) * 0.78);
+      const x1 = Math.round(cx + Math.cos(ang) * rInner);
+      const y1 = Math.round(cy + Math.sin(ang) * rInner);
+      const x2 = Math.round(cx + Math.cos(ang) * rOuter);
+      const y2 = Math.round(cy + Math.sin(ang) * rOuter);
+      const col = opts.effect === 'screen_shake' ? (i % 3 === 0 ? '#f59e0b' : '#ffffff') : '#ffffff';
+      const sw = i % 2 === 0 ? 3.2 : 1.6;
+      return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-opacity="0.48" stroke-width="${sw}"/>`;
+    }).join('');
+    fxLayer = `${rays}<rect x="14" y="14" width="${width - 28}" height="${height - 28}" fill="none" stroke="${opts.effect === 'screen_shake' ? '#ef4444' : '#f59e0b'}" stroke-opacity="0.55" stroke-width="6"/>`;
+  } else if (opts.effect === 'speed_lines') {
+    const streaks = Array.from({ length: 28 }, (_, i) => {
+      const y = Math.round((i / 28) * height);
+      const len = 180 + ((i * 83) % 340);
+      const leftSide = i % 2 === 0;
+      const x1 = leftSide ? 0 : width - len;
+      const x2 = leftSide ? len : width;
+      return `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y - 18}" stroke="#f8fafc" stroke-opacity="0.42" stroke-width="${i % 3 === 0 ? 3.5 : 1.5}"/>`;
+    }).join('');
+    fxLayer = streaks;
+  } else if (opts.effect === 'rain_noir') {
+    const drops = Array.from({ length: 54 }, (_, i) => {
+      const x = (i * 97) % width;
+      const y = (i * 61) % height;
+      const len = 46 + (i % 4) * 18;
+      return `<line x1="${x}" y1="${y}" x2="${x - 16}" y2="${y + len}" stroke="#dbeafe" stroke-opacity="0.34" stroke-width="1.4" stroke-linecap="round"/>`;
+    }).join('');
+    fxLayer = `${drops}<rect width="${width}" height="${height}" fill="url(#noirVignette)"/>`;
+  } else if (opts.effect === 'ember_sparks') {
+    const embers = Array.from({ length: 40 }, (_, i) => {
+      const x = (i * 109 + 33) % width;
+      const y = Math.round(height * 0.25) + ((i * 73) % Math.round(height * 0.72));
+      const r = 2 + (i % 5);
+      return `<circle cx="${x}" cy="${y}" r="${r}" fill="${i % 2 === 0 ? '#f97316' : '#fde047'}" fill-opacity="0.78"/>`;
+    }).join('');
+    fxLayer = `<rect y="${Math.round(height * 0.68)}" width="${width}" height="${Math.round(height * 0.32)}" fill="url(#emberGlow)"/>${embers}`;
+  } else if (opts.effect === 'ink_flash') {
+    fxLayer = `
+      <path d="M 0 ${Math.round(height * 0.78)} Q ${Math.round(width * 0.45)} ${Math.round(height * 0.42)} ${width} ${Math.round(height * 0.14)}" fill="none" stroke="#09090b" stroke-opacity="0.72" stroke-width="34" stroke-linecap="round"/>
+      <path d="M 0 ${Math.round(height * 0.78)} Q ${Math.round(width * 0.45)} ${Math.round(height * 0.42)} ${width} ${Math.round(height * 0.14)}" fill="none" stroke="#fef3c7" stroke-opacity="0.88" stroke-width="6" stroke-linecap="round"/>
+    `;
+  } else if (opts.effect === 'scroll_title') {
+    const boxW = Math.round(width * 0.68);
+    const boxX = Math.round((width - boxW) / 2);
+    const boxY = Math.round(height * 0.11);
+    fxLayer = `
+      <rect x="${boxX}" y="${boxY}" width="${boxW}" height="96" rx="8" fill="#14110e" fill-opacity="0.86" stroke="#d4a359" stroke-width="2.5"/>
+      <rect x="${boxX + 18}" y="${boxY + 22}" width="52" height="52" rx="4" fill="#b91c1c" stroke="#fca5a5" stroke-width="1.5"/>
+      <text x="${boxX + 44}" y="${boxY + 57}" text-anchor="middle" fill="#fef2f2" font-family="Noto Sans CJK SC, sans-serif" font-size="28" font-weight="800">宋</text>
+      <text x="${boxX + 92}" y="${boxY + 60}" fill="#f8ecd4" font-family="Noto Sans CJK SC, sans-serif" font-size="34" font-weight="800" letter-spacing="4">${escapeXml(text || '铁火入汴梁 · 漫剧')}</text>
+    `;
+  }
+
+  let calloutLayer = '';
+  if (text && opts.effect !== 'scroll_title') {
+    const isImpact = opts.effect === 'screen_shake' || opts.effect === 'zoom_punch' || opts.effect === 'ink_flash';
+    const fontSize = isImpact ? 52 : 34;
+    const ty = isImpact ? Math.round(height * 0.22) : Math.round(height * 0.15);
+    const fill = isImpact ? '#fbbf24' : '#f8fafc';
+    calloutLayer = `
+      <rect x="${Math.round(width * 0.06)}" y="${ty - fontSize - 8}" width="${Math.min(width - 96, text.length * fontSize + 64)}" height="${fontSize + 28}" rx="10" fill="#090b10" fill-opacity="0.72" stroke="${isImpact ? '#ef4444' : '#d97706'}" stroke-width="2.5"/>
+      <text x="${Math.round(width * 0.06) + 28}" y="${ty}" fill="${fill}" font-family="Noto Sans CJK SC, sans-serif" font-size="${fontSize}" font-weight="900" letter-spacing="2">${escapeXml(text)}</text>
+    `;
+  }
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <defs>
+      <radialGradient id="noirVignette" cx="50%" cy="50%" r="65%">
+        <stop offset="55%" stop-color="#000000" stop-opacity="0"/>
+        <stop offset="100%" stop-color="#020617" stop-opacity="0.62"/>
+      </radialGradient>
+      <linearGradient id="emberGlow" x1="0%" y1="100%" x2="0%" y2="0%">
+        <stop offset="0%" stop-color="#ea580c" stop-opacity="0.45"/>
+        <stop offset="100%" stop-color="#ea580c" stop-opacity="0"/>
+      </linearGradient>
+    </defs>
+    ${fxLayer}
+    ${calloutLayer}
   </svg>`;
 
   return renderSvgToPngBuffer(svg, width);
@@ -257,6 +395,7 @@ export function buildImageCameraFilter(
   motion: CameraMotionId,
   durationSec: number,
   dimensions: { width: number; height: number },
+  comicEffect?: ComicEffectId,
 ): string {
   const { width, height } = dimensions;
   const totalFrames = Math.max(24, Math.round(durationSec * 24));
@@ -264,7 +403,7 @@ export function buildImageCameraFilter(
   const p = `min(on/${frames},1)`;
   const base = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`;
 
-  if (motion === 'static') {
+  if (motion === 'static' && (!comicEffect || comicEffect === 'none' || comicEffect === 'scroll_title' || comicEffect === 'rain_noir')) {
     return `${base},fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
   }
 
@@ -272,36 +411,50 @@ export function buildImageCameraFilter(
   let x = '(iw-iw/zoom)/2';
   let y = '(ih-ih/zoom)/2';
 
-  switch (motion) {
-    case 'dolly-out':
-      z = `1.10-0.09*${p}`;
-      break;
-    case 'pan-left':
-      z = '1.10';
-      x = `(iw-iw/zoom)*(1-${p})`;
-      break;
-    case 'pan-right':
-    case 'tracking':
-      z = '1.10';
-      x = `(iw-iw/zoom)*${p}`;
-      break;
-    case 'crane-up':
-      z = `1.08+0.04*${p}`;
-      y = `(ih-ih/zoom)*(1-${p})`;
-      break;
-    case 'orbit':
-      z = `1.06+0.06*${p}`;
-      x = `(iw-iw/zoom)*(0.5+0.35*sin(${p}*3.14159))`;
-      break;
-    case 'handheld':
-      z = `1.06+0.02*sin(on/8)`;
-      x = `(iw-iw/zoom)*(0.5+0.12*sin(on/11))`;
-      y = `(ih-ih/zoom)*(0.5+0.10*cos(on/9))`;
-      break;
-    case 'dolly-in':
-    default:
-      z = `1+0.10*${p}`;
-      break;
+  if (comicEffect === 'screen_shake') {
+    z = '1.12';
+    x = `(iw-iw/zoom)*(0.5+0.30*sin(on*1.9))`;
+    y = `(ih-ih/zoom)*(0.5+0.28*cos(on*2.3))`;
+  } else if (comicEffect === 'zoom_punch') {
+    z = `1.0+0.20*min(on/16,1)+0.04*${p}`;
+    x = '(iw-iw/zoom)/2';
+    y = '(ih-ih/zoom)/2';
+  } else if (comicEffect === 'speed_lines') {
+    z = '1.14';
+    x = `(iw-iw/zoom)*${p}`;
+    y = '(ih-ih/zoom)/2';
+  } else {
+    switch (motion) {
+      case 'dolly-out':
+        z = `1.10-0.09*${p}`;
+        break;
+      case 'pan-left':
+        z = '1.10';
+        x = `(iw-iw/zoom)*(1-${p})`;
+        break;
+      case 'pan-right':
+      case 'tracking':
+        z = '1.10';
+        x = `(iw-iw/zoom)*${p}`;
+        break;
+      case 'crane-up':
+        z = `1.08+0.04*${p}`;
+        y = `(ih-ih/zoom)*(1-${p})`;
+        break;
+      case 'orbit':
+        z = `1.06+0.06*${p}`;
+        x = `(iw-iw/zoom)*(0.5+0.35*sin(${p}*3.14159))`;
+        break;
+      case 'handheld':
+        z = `1.06+0.02*sin(on/8)`;
+        x = `(iw-iw/zoom)*(0.5+0.12*sin(on/11))`;
+        y = `(ih-ih/zoom)*(0.5+0.10*cos(on/9))`;
+        break;
+      case 'dolly-in':
+      default:
+        z = `1+0.10*${p}`;
+        break;
+    }
   }
 
   return `${base},zoompan=z='${z}':x='${x}':y='${y}':d=${totalFrames}:s=${width}x${height}:fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
@@ -313,6 +466,8 @@ export async function renderStillKeyframeToMp4(input: {
   cameraMotion: CameraMotionId;
   durationSec: number;
   aspectRatio: AspectRatio;
+  comicEffect?: ComicEffectId;
+  comicOverlayText?: string;
 }): Promise<Buffer> {
   const dims = dimensionsForAspect(input.aspectRatio);
   const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-keyframe-'));
@@ -321,42 +476,59 @@ export async function renderStillKeyframeToMp4(input: {
     const src = path.join(work, `still.${ext}`);
     const out = path.join(work, 'shot.mp4');
     await writeFile(src, input.imageBytes);
-    const vf = buildImageCameraFilter(input.cameraMotion, input.durationSec, dims);
-    const isStatic = input.cameraMotion === 'static';
-    await execFileAsync(
-      FFMPEG_BIN,
-      [
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-nostdin',
-        ...(isStatic ? ['-loop', '1', '-framerate', '24'] : []),
-        '-i',
-        src,
-        '-vf',
-        vf,
-        '-an',
-        '-r',
-        '24',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '22',
-        '-threads',
-        '2',
-        '-pix_fmt',
-        'yuv420p',
-        '-t',
-        String(input.durationSec),
-        '-movflags',
-        '+faststart',
-        '-y',
-        out,
-      ],
-      { timeout: 120000, maxBuffer: 8192 },
+    const effect = input.comicEffect || 'none';
+    const hasOverlay = effect !== 'none' || Boolean(input.comicOverlayText?.trim());
+    const vf = buildImageCameraFilter(input.cameraMotion, input.durationSec, dims, effect);
+    const isStatic =
+      input.cameraMotion === 'static' &&
+      (effect === 'none' || effect === 'scroll_title' || effect === 'rain_noir');
+
+    const args: string[] = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
+    if (isStatic) args.push('-loop', '1', '-framerate', '24');
+    args.push('-i', src);
+
+    if (hasOverlay) {
+      const overlayPath = path.join(work, 'comic-fx.png');
+      const overlayPng = renderComicOverlayPng({
+        aspect: input.aspectRatio,
+        effect,
+        overlayText: input.comicOverlayText,
+      });
+      await writeFile(overlayPath, overlayPng);
+      args.push('-i', overlayPath);
+      args.push(
+        '-filter_complex',
+        `[0:v]${vf}[bg];[bg][1:v]overlay=0:0:shortest=1[out]`,
+        '-map',
+        '[out]',
+      );
+    } else {
+      args.push('-vf', vf);
+    }
+
+    args.push(
+      '-an',
+      '-r',
+      '24',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '22',
+      '-threads',
+      '2',
+      '-pix_fmt',
+      'yuv420p',
+      '-t',
+      String(input.durationSec),
+      '-movflags',
+      '+faststart',
+      '-y',
+      out,
     );
+
+    await execFileAsync(FFMPEG_BIN, args, { timeout: 120000, maxBuffer: 8192 });
     return await readFile(out);
   } finally {
     await rm(work, { recursive: true, force: true });

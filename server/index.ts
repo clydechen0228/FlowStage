@@ -23,6 +23,7 @@ import {
   buildGoogleFlowScenebuilderPackage,
   composeProjectMasterVideo,
   createNewProject,
+  createNextEpisodeInSeries,
   ensureSeedProject,
   generateIngredientReferenceImage,
   generateProjectNarration,
@@ -198,6 +199,15 @@ app.post('/api/projects', (req, res) => {
     res.json(createNewProject(req.body || {}));
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'CREATE_PROJECT_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/next-episode', (req, res) => {
+  try {
+    const created = createNextEpisodeInSeries(req.params.id, req.body || {});
+    res.json(created);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'NEXT_EPISODE_FAILED' });
   }
 });
 

@@ -172,6 +172,33 @@ export const App: React.FC = () => {
                 <Plus size={13} />
                 新建影片
               </button>
+              {project && (
+                <button
+                  id="btn-next-episode"
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={busy}
+                  title="创建同一连续剧的下一集，自动继承全部角色/武器/场景定妆设定与上集前情提要"
+                  onClick={() =>
+                    void runAction('', async () => {
+                      const created = await apiRequest<StudioProject>(
+                        `/api/projects/${encodeURIComponent(project.id)}/next-episode`,
+                        { method: 'POST', body: JSON.stringify({}) },
+                      );
+                      const list = await apiRequest('/api/projects');
+                      setProjects(list.items || []);
+                      await loadProjectDetail(created.id);
+                      setStage('writer');
+                      setToast(
+                        `已新建连续剧《${created.title}》，自动继承 ${created.screenplay.ingredients.length} 项角色/武器/场景设定与前情提要。`,
+                      );
+                    })
+                  }
+                >
+                  <Layers size={13} />
+                  新建下一集
+                </button>
+              )}
               <button
                 id="btn-open-autopilot"
                 type="button"

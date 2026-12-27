@@ -4,6 +4,11 @@ import { cloudReadCollection, cloudWriteDoc } from './cloudStore';
 import { readCreativeSkills } from './modelService';
 import { buildLyriaMusicPrompt } from '../shared/musicStyle';
 import {
+  buildIronSongEpisode1Project,
+  parseDialogueScriptText,
+  synthesizeMultiCastNarration,
+} from './comicSeries';
+import {
   invokeImageGeneration,
   invokeMusicGeneration,
   invokeTextOrNull,
@@ -252,14 +257,21 @@ function buildShowcaseProject(): StudioProject {
 export function ensureSeedProject(): void {
   const count = (db.prepare('SELECT COUNT(*) AS c FROM studio_projects').get() as any)?.c || 0;
   if (count === 0) {
-    const seed = buildShowcaseProject();
-    saveProject(seed);
+    saveProject(buildShowcaseProject());
+  }
+  const hasSongEp1 = db.prepare('SELECT id FROM studio_projects WHERE id = ?').get('proj_song_ep1');
+  if (!hasSongEp1) {
+    saveProject(buildIronSongEpisode1Project());
   }
 }
 
 export function listProjects(): Array<{
   id: string;
   title: string;
+  seriesId?: string;
+  seriesTitle?: string;
+  episodeNumber?: number;
+  comicStyleMode?: boolean;
   genre: FilmGenre;
   aspectRatio: AspectRatio;
   targetDurationSec: number;
@@ -274,6 +286,10 @@ export function listProjects(): Array<{
     return {
       id: p.id,
       title: p.title,
+      seriesId: p.seriesId,
+      seriesTitle: p.seriesTitle,
+      episodeNumber: p.episodeNumber,
+      comicStyleMode: p.comicStyleMode,
       genre: p.genre,
       aspectRatio: p.aspectRatio,
       targetDurationSec: p.targetDurationSec,
@@ -282,6 +298,88 @@ export function listProjects(): Array<{
       updatedAt: p.updatedAt,
     };
   });
+}
+
+export function createNextEpisodeInSeries(
+  sourceProjectId: string,
+  input: { title?: string; premise?: string } = {},
+): StudioProject {
+  const prev = getProject(sourceProjectId);
+  if (!prev) throw new Error('PROJECT_NOT_FOUND');
+
+  const now = new Date().toISOString();
+  const seriesId = prev.seriesId || `series_${prev.id.slice(0, 12)}`;
+  const seriesTitle = prev.seriesTitle || prev.title.replace(/·\s*第\d+集.*$/, '').trim();
+  const nextEp = (prev.episodeNumber || 1) + 1;
+
+  // Persist seriesId on Episode 1 if it wasn't part of a series yet
+  if (!prev.seriesId) {
+    prev.seriesId = seriesId;
+    prev.seriesTitle = seriesTitle;
+    prev.episodeNumber = 1;
+    saveProject(prev);
+  }
+
+  const lastShot = prev.storyboard[prev.storyboard.length - 1];
+  const recap = `【第${prev.episodeNumber || 1}集前情提要】${prev.screenplay.logline || prev.premise}${
+    lastShot?.spokenVoiceover ? ` 上集结尾：「${lastShot.spokenVoiceover}」` : ''
+  }`;
+
+  const nextTitle = (input.title || `${seriesTitle} · 第${nextEp}集`).trim();
+  const nextPremise = (
+    input.premise ||
+    `${recap}\n本集紧接上集结尾继续展开冲突与反转，保持原班主角、武器装备与场景视觉设定一致。`
+  ).trim();
+
+  const nextProject: StudioProject = {
+    id: `proj_${randomUUID().slice(0, 10)}`,
+    title: nextTitle,
+    seriesId,
+    seriesTitle,
+    episodeNumber: nextEp,
+    previousEpisodeRecap: recap,
+    comicStyleMode: prev.comicStyleMode ?? true,
+    genre: prev.genre,
+    aspectRatio: prev.aspectRatio,
+    targetDurationSec: prev.targetDurationSec,
+    targetShotSec: prev.targetShotSec,
+    pacing: prev.pacing,
+    premise: nextPremise,
+    screenplay: {
+      logline: '',
+      theme: prev.screenplay.theme,
+      emotionalArc: '',
+      acts: [],
+      fullScript: '',
+      // Inherit the entire Series Bible (characters, weapons, locations + already-generated reference artifactIds!)
+      ingredients: prev.screenplay.ingredients.map((ing) => ({ ...ing })),
+      generatedBy: 'series-inherited',
+      updatedAt: now,
+    },
+    conception: {
+      ...prev.conception,
+      title: `${nextTitle} · 视听构思`,
+      approved: false,
+      updatedAt: now,
+    },
+    storyboard: [],
+    audio: {
+      ...prev.audio,
+      narrationArtifactId: undefined,
+      narrationModel: undefined,
+      measuredNarrationSec: undefined,
+      srtSubtitles: '',
+      musicArtifactId: undefined,
+      musicModel: undefined,
+      measuredMusicSec: undefined,
+      dialogueScript: [],
+    },
+    runs: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  return saveProject(nextProject);
 }
 
 export function getProject(id: string): StudioProject | null {
@@ -921,6 +1019,7 @@ export async function generateShotKeyframe(
       subtitle: shot.visualScene,
       paletteHex: project.conception.hexSwatches,
       seedIndex: shotIndex * 2 + (slot === 'end' ? 1 : 0),
+      comicStyle: Boolean(project.comicStyleMode),
     },
   });
 
@@ -1047,8 +1146,10 @@ Return JSON {"program": AnimationProgram}.`,
         cameraMotion: activeShot.cameraMotion,
         durationSec: activeShot.durationSec,
         aspectRatio: project.aspectRatio,
+        comicEffect: activeShot.comicEffect,
+        comicOverlayText: activeShot.comicOverlayText || (project.comicStyleMode ? activeShot.onScreenText : undefined),
       });
-      usedModel = `flowstage-camera-${activeShot.cameraMotion} (Veo 未配置降级)`;
+      usedModel = `flowstage-camera-${activeShot.cameraMotion}${activeShot.comicEffect && activeShot.comicEffect !== 'none' ? `+${activeShot.comicEffect}` : ''} (Veo 未配置降级)`;
       sourceMode = 'local_studio';
     }
   } else {
@@ -1057,11 +1158,11 @@ Return JSON {"program": AnimationProgram}.`,
       const kf = await generateShotKeyframe(projectId, shotIndex, 'start');
       project = kf.project;
       sourceMode = kf.sourceMode;
-      usedModel = `${kf.model} + ffmpeg-${shot.cameraMotion}`;
+      usedModel = `${kf.model} + ffmpeg-${shot.cameraMotion}${shot.comicEffect && shot.comicEffect !== 'none' ? `+${shot.comicEffect}` : ''}`;
     } else {
       const kfMedia = readMediaBytes(shot.startFrameArtifactId);
       sourceMode = kfMedia?.record.sourceMode === 'live_ai' ? 'live_ai' : 'local_studio';
-      usedModel = `${kfMedia?.record.model || 'keyframe'} + ffmpeg-${shot.cameraMotion}`;
+      usedModel = `${kfMedia?.record.model || 'keyframe'} + ffmpeg-${shot.cameraMotion}${shot.comicEffect && shot.comicEffect !== 'none' ? `+${shot.comicEffect}` : ''}`;
     }
     const activeShot = project.storyboard[shotIndex];
     const kfMedia = readMediaBytes(activeShot.startFrameArtifactId!)!;
@@ -1071,6 +1172,8 @@ Return JSON {"program": AnimationProgram}.`,
       cameraMotion: activeShot.cameraMotion,
       durationSec: activeShot.durationSec,
       aspectRatio: project.aspectRatio,
+      comicEffect: activeShot.comicEffect,
+      comicOverlayText: activeShot.comicOverlayText || (project.comicStyleMode ? activeShot.onScreenText : undefined),
     });
   }
 
@@ -1216,34 +1319,53 @@ export async function generateProjectNarration(
   const project = getProject(projectId);
   if (!project) throw new Error('PROJECT_NOT_FOUND');
 
-  const fullText = project.storyboard
-    .map((s) => s.spokenVoiceover?.trim())
-    .filter(Boolean)
-    .join(' ');
-
-  const liveTts = fullText
-    ? await invokeTtsOrNull({ text: fullText, voiceId: project.audio.voiceId })
-    : null;
-
   let bytes: Buffer;
   let durationSec: number;
   let srt: string;
   let model: string;
   let sourceMode: 'live_ai' | 'local_studio';
 
-  if (liveTts) {
-    bytes = liveTts.bytes;
-    durationSec = liveTts.durationSec;
-    srt = liveTts.srt;
-    model = liveTts.model;
-    sourceMode = 'live_ai';
+  const parsedMultiCast =
+    project.audio.voiceMode === 'multi_cast'
+      ? project.audio.dialogueScript && project.audio.dialogueScript.length > 0
+        ? project.audio.dialogueScript
+        : parseDialogueScriptText(
+            project.screenplay.fullScript || project.storyboard.map((s) => s.spokenVoiceover).join('\n'),
+            project.audio.voiceCast,
+          )
+      : [];
+
+  if (parsedMultiCast.length > 0) {
+    const multi = await synthesizeMultiCastNarration(parsedMultiCast);
+    bytes = multi.bytes;
+    durationSec = multi.durationSec;
+    srt = multi.srt;
+    model = multi.model;
+    sourceMode = multi.sourceMode;
   } else {
-    const guide = await synthesizeGuideNarrationMp3(project.storyboard);
-    bytes = guide.bytes;
-    durationSec = guide.durationSec;
-    srt = guide.srt;
-    model = 'flowstage-guide-narration-v1';
-    sourceMode = 'local_studio';
+    const fullText = project.storyboard
+      .map((s) => s.spokenVoiceover?.trim())
+      .filter(Boolean)
+      .join(' ');
+
+    const liveTts = fullText
+      ? await invokeTtsOrNull({ text: fullText, voiceId: project.audio.voiceId })
+      : null;
+
+    if (liveTts) {
+      bytes = liveTts.bytes;
+      durationSec = liveTts.durationSec;
+      srt = liveTts.srt;
+      model = liveTts.model;
+      sourceMode = 'live_ai';
+    } else {
+      const guide = await synthesizeGuideNarrationMp3(project.storyboard);
+      bytes = guide.bytes;
+      durationSec = guide.durationSec;
+      srt = guide.srt;
+      model = 'flowstage-guide-narration-v1';
+      sourceMode = 'local_studio';
+    }
   }
 
   const artifact = saveMediaArtifact({
@@ -1263,7 +1385,7 @@ export async function generateProjectNarration(
   project.audio.measuredNarrationSec = durationSec;
   project.audio.srtSubtitles = srt;
 
-  if (autoFitTimeline && liveTts && project.storyboard.length > 0) {
+  if (autoFitTimeline && sourceMode === 'live_ai' && project.storyboard.length > 0) {
     // Proportionally align shot durations to spoken character count over measured TTS duration
     const weights = project.storyboard.map((s) => Math.max(4, Array.from(s.spokenVoiceover || '').length));
     const sumW = weights.reduce((a, b) => a + b, 0);
