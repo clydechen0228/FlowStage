@@ -410,7 +410,7 @@ export async function invokeVeoVideoOrNull(input: {
           })
         : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl, timeout: 180000 } } : { httpOptions: { timeout: 180000 } }) });
 
-      // Scentora Gemini Omni 1.1 Flash path via interactions.create
+      // Gemini Omni 1.1 / 1.2 Flash path via Interactions API (supported on Google AI Studio!)
       if (/omni/i.test(profile.model)) {
         const omniInput = input.startFrame
           ? [
@@ -427,9 +427,14 @@ export async function invokeVeoVideoOrNull(input: {
           input: omniInput,
           response_format: { type: 'video', aspect_ratio: input.aspectRatio, resolution: '720p' },
         });
-        const encoded = result?.output_video?.data;
-        if (result?.status !== 'completed' || !encoded) {
-          throw Object.assign(new Error('GEMINI_OMNI_NO_VIDEO'), { code: 'GEMINI_OMNI_NO_VIDEO' });
+        const outputBlock = Array.isArray(result?.outputs)
+          ? result.outputs.find((o: any) => o?.type === 'video' && o?.data)
+          : null;
+        const encoded = result?.output_video?.data || outputBlock?.data;
+        if ((result?.status && result.status !== 'completed') || !encoded) {
+          throw Object.assign(new Error(`GEMINI_OMNI_NO_VIDEO:${result?.status || 'empty'}`), {
+            code: 'GEMINI_OMNI_NO_VIDEO',
+          });
         }
         return {
           bytes: Buffer.from(encoded, 'base64'),

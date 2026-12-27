@@ -148,9 +148,9 @@ export function defaultModelConfiguration(): ModelConfiguration {
     ),
     make(
       'nanobanana-studio',
-      'Scentora · Nano Banana 2 Lite 生图 (AI Studio)',
+      'Scentora · Gemini 3 Pro Image 生图 (AI Studio)',
       'gemini_image',
-      e.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image',
+      e.GEMINI_IMAGE_MODEL || 'gemini-3-pro-image',
       'GEMINI_IMAGE_API_KEY',
     ),
     make('vertex-imagen4', 'Vertex AI · Imagen 4 (GCP)', 'vertex_image', 'imagen-4.0-generate-001', 'VERTEX_ACCESS_TOKEN', '', {
@@ -166,8 +166,8 @@ export function defaultModelConfiguration(): ModelConfiguration {
       'QWEN_IMAGE_BASE_URL',
       { currency: 'CNY' },
     ),
-    make('veo31-studio', 'Google Flow · Veo 3.1 动态视频 (AI Studio)', 'veo_video', 'veo-3.1-generate-preview', 'GEMINI_VIDEO_API_KEY'),
-    make('scentora-gemini-omni', 'Scentora · Gemini Omni 1.1 Flash 动态镜头 (AI Studio)', 'veo_video', e.GEMINI_OMNI_MODEL || 'gemini-omni-1.1-flash', 'GEMINI_VIDEO_API_KEY'),
+    make('veo31-studio', 'Google Flow · Veo 3.1 动态视频 (AI Studio / Vertex)', 'veo_video', 'veo-3.1-generate-preview', 'GEMINI_VIDEO_API_KEY'),
+    make('scentora-gemini-omni', 'Scentora · Gemini Omni 1.2 Flash 动态视频 (AI Studio)', 'veo_video', e.GEMINI_OMNI_MODEL || 'gemini-omni-1.2-flash', 'GEMINI_VIDEO_API_KEY'),
     make('vertex-veo31', 'Vertex AI · Veo 3.1 电影视频 (GCP)', 'vertex_veo', 'veo-3.1-generate-001', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
@@ -178,7 +178,7 @@ export function defaultModelConfiguration(): ModelConfiguration {
       gcpLocation,
     }),
     make('lyria-studio', 'Scentora · Lyria 3 Clip 30秒配乐/歌曲 (AI Studio)', 'lyria_music', e.GEMINI_MUSIC_MODEL || 'lyria-3-clip-preview', 'GEMINI_MUSIC_API_KEY'),
-    make('scentora-lyria-full', 'Scentora · Lyria 3.5 整首歌曲/配乐 (AI Studio)', 'lyria_music', e.GEMINI_MUSIC_LONG_MODEL || 'lyria-3.5', 'GEMINI_MUSIC_API_KEY'),
+    make('scentora-lyria-full', 'Scentora · Lyria 3.5 / 4 整首歌曲与配乐 (AI Studio)', 'lyria_music', e.GEMINI_MUSIC_LONG_MODEL || 'lyria-3.5', 'GEMINI_MUSIC_API_KEY'),
     make('vertex-lyria2', 'Vertex AI · Lyria 2 原创配乐 (GCP)', 'vertex_lyria', 'lyria-002', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
@@ -194,9 +194,9 @@ export function defaultModelConfiguration(): ModelConfiguration {
     motion_graphics_code: useVertex ? 'vertex-gemini-pro' : 'gemini-flash-studio',
     continuity_review: useVertex ? 'vertex-gemini-pro' : 'gemini-flash-studio',
     ingredient_image: useVertex ? 'vertex-imagen4' : 'nanobanana-studio',
-    shot_video: useVertex ? 'vertex-veo31' : 'veo31-studio',
+    shot_video: useVertex ? 'vertex-veo31' : 'scentora-gemini-omni',
     voice_narration: useVertex ? 'vertex-chirp3' : 'gemini-tts-studio',
-    music_score: useVertex ? 'vertex-lyria2' : 'lyria-studio',
+    music_score: useVertex ? 'vertex-lyria2' : 'scentora-lyria-full',
     music_long: useVertex ? 'vertex-lyria2' : 'scentora-lyria-full',
   };
 
@@ -292,7 +292,22 @@ export function readModelConfiguration(): { version: number; configuration: Mode
       p.model = 'gemini-3.1-flash-lite';
       p.label = p.label.replace(/Gemini 2\.5 Flash/gi, 'Gemini 3.1 Flash Lite');
       migrated = true;
+    } else if (p.id === 'scentora-gemini-omni' && p.model === 'gemini-omni-1.1-flash') {
+      p.model = 'gemini-omni-1.2-flash';
+      p.label = p.label.replace(/1\.1/g, '1.2');
+      migrated = true;
+    } else if (p.id === 'nanobanana-studio' && p.model === 'gemini-3.1-flash-lite-image') {
+      p.model = 'gemini-3-pro-image';
+      p.label = 'Scentora · Gemini 3 Pro Image 生图 (AI Studio)';
+      migrated = true;
     }
+  }
+  if (
+    parsed.bindings.shot_video === 'veo31-studio' &&
+    parsed.profiles.some((p) => p.id === 'scentora-gemini-omni' && p.enabled)
+  ) {
+    parsed.bindings.shot_video = 'scentora-gemini-omni';
+    migrated = true;
   }
   const configuration = validateModelConfiguration(parsed);
   if (migrated) {
