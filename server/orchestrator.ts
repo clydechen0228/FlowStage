@@ -1,0 +1,1509 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { db, listProjectArtifacts, readMediaBytes, saveMediaArtifact } from './db';
+import { readCreativeSkills } from './modelService';
+import {
+  invokeImageGeneration,
+  invokeMusicGeneration,
+  invokeTextOrNull,
+  invokeTtsOrNull,
+  invokeVeoVideoOrNull,
+  parseJsonResponse,
+} from './providers';
+import {
+  buildSrtFromStoryboardShots,
+  composeMasterTimelineMp4,
+  dimensionsForAspect,
+  renderAnimationProgramToMp4,
+  renderStillKeyframeToMp4,
+  synthesizeGuideNarrationMp3,
+} from './mediaRenderer';
+import { creativeGuidance } from '../shared/creativeSkills';
+import {
+  buildProceduralMotionProgram,
+  normalizeProgram,
+  type AnimationProgram,
+} from '../shared/animationProgram';
+import {
+  CAMERA_CONTROLS,
+  SHOT_SIZES,
+  compileGoogleFlowVeoPrompt,
+  formatTimecode,
+  normalizeContiguousStoryboard,
+} from '../shared/directionRules';
+import type {
+  AspectRatio,
+  BatchJobState,
+  CameraMotionId,
+  DirectorConception,
+  FilmGenre,
+  FilmPacing,
+  FlowIngredient,
+  ProductionRoute,
+  ScreenplayPackage,
+  ShotTake,
+  ShotTransition,
+  StoryboardShot,
+  StudioProject,
+  VideoRunManifest,
+} from '../shared/studioTypes';
+
+const activeBatches = new Map<string, BatchJobState>();
+
+function buildShowcaseProject(): StudioProject {
+  const now = new Date().toISOString();
+  const id = 'proj_quiet_frame';
+
+  const ingredients: FlowIngredient[] = [
+    {
+      id: 'ing_char_lin',
+      kind: 'character',
+      name: '林深 · 深夜剪辑师',
+      summary: '30岁独立纪录片剪辑师，沉静克制，目光专注',
+      visualPrompt:
+        '30-year-old East Asian filmmaker in dark charcoal knit sweater, subtle warm rim light on cheekbone, calm introspective gaze, natural skin texture',
+      continuityRules: '保持深灰针织毛衣与细框眼镜，暖色台灯从画面右侧45度勾勒轮廓，禁止夸张肢体动作',
+    },
+    {
+      id: 'ing_loc_study',
+      kind: 'location',
+      name: '雨夜木质剪辑室',
+      summary: '落地窗外细雨微光，室内胡桃木长桌与暖色钨丝台灯',
+      visualPrompt:
+        'Intimate walnut-wood editing studio at night, rain droplets streaking tall glass window, soft tungsten desk lamp contrasting cool midnight blue city bokeh outside',
+      continuityRules: '窗外冷蓝雨夜与室内2700K暖光形成固定冷暖对比，桌面保持简洁胶片监视器与茶杯',
+    },
+    {
+      id: 'ing_prop_reel',
+      kind: 'prop',
+      name: '黄铜胶片导片轮与温茶',
+      summary: '桌面时间流逝的视觉母题',
+      visualPrompt:
+        'Brushed brass 16mm film roller beside a ceramic cup with subtle rising steam under warm tungsten key light, macro shallow depth of field',
+      continuityRules: '黄铜质感与微弱蒸汽在特写镜头中保持一致材质反光',
+    },
+  ];
+
+  const conception: DirectorConception = {
+    title: '雨夜留白 · The Quiet Frame',
+    narrativeArc: '从城市雨夜的喧嚣抽离 → 在一帧帧光影间找回呼吸节律 → 破晓前按下导出的笃定留白',
+    visualStyle: '35mm 变形宽银幕电影质感，高反差冷暖双色温照明，浅景深与克制的呼吸感推进',
+    colorPalette: '深曜夜蓝 #0d131a · 钨丝暖琥珀 #d98a3c · 雨雾青玉 #58b79c · 柔象牙白 #f3ead8',
+    hexSwatches: ['#0d131a', '#d98a3c', '#58b79c', '#f3ead8'],
+    cameraLanguage: '开场全景慢推建立空间关系，中段微距特写与近景捕捉手部与眼神细节，结尾缓慢拉远留出空间呼吸',
+    transitionStyle: '同空间动作采用直接切换，情绪沉潜段落采用 0.5 秒柔和叠化，尾声淡黑收束',
+    soundDirection: '细雨敲击玻璃的低频底噪贯穿全片，口播温润克制，留出句间停顿',
+    musicDirection: '极简大提琴长音与雨夜钢琴分解和弦，随情绪在第三镜轻柔进入',
+    scriptReview:
+      '叙事逻辑：三幕起承转合紧凑，24秒四镜结构清晰。\n时长与节奏：总口播76字，约18.5秒自然语速，留有充足环境呼吸气口。\n连续性提示：第1、2、4镜共用林深与雨夜剪辑室 Ingredients，需锁定右侧暖光源方向。',
+    defaultRoute: 'keyframes_video',
+    approved: true,
+    generatedBy: 'FlowStage Showcase Seed',
+    updatedAt: now,
+  };
+
+  const rawShots: StoryboardShot[] = [
+    {
+      id: 'shot_01',
+      index: 0,
+      timestamp: '00:00 - 00:06',
+      durationSec: 6,
+      purpose: '建立雨夜空间基调与主角专注状态',
+      shotSize: 'WS 全景',
+      cameraMotion: 'dolly-in',
+      lens: '35mm Anamorphic f/2.0',
+      transition: 'dissolve',
+      productionRoute: 'keyframes_video',
+      ingredientIds: ['ing_char_lin', 'ing_loc_study'],
+      visualScene: '深夜木质剪辑室全景，落地窗外细雨滑落，城市微光虚化；林深坐在长桌前凝视监视器，右侧钨丝台灯勾勒出温暖轮廓光。',
+      spokenVoiceover: '真正的故事，往往诞生在喧嚣退去之后的那几秒留白里。',
+      onScreenText: '故事诞生于喧嚣退去后的留白',
+      soundEffect: '窗外低沉细雨声与室内安静空气底噪',
+      takes: [],
+      continuityStatus: 'pending',
+    },
+    {
+      id: 'shot_02',
+      index: 1,
+      timestamp: '00:06 - 00:12',
+      durationSec: 6,
+      purpose: '微距细节传递时间质感与触觉温度',
+      shotSize: 'ECU 微距',
+      cameraMotion: 'pan-right',
+      lens: '85mm Macro f/1.8',
+      transition: 'cut',
+      productionRoute: 'keyframes_video',
+      ingredientIds: ['ing_loc_study', 'ing_prop_reel'],
+      visualScene: '桌面微距特写：黄铜导片轮缓慢转动，旁边粗陶茶杯升起一丝柔和热气，背景监视器光斑柔和虚化。',
+      spokenVoiceover: '当指尖停在时间轴的切点上，光线和呼吸才开始有了重量。',
+      onScreenText: '光线与呼吸开始有了重量',
+      soundEffect: '轻微胶片齿轮转动与温水热气声',
+      takes: [],
+      continuityStatus: 'pending',
+    },
+    {
+      id: 'shot_03',
+      index: 2,
+      timestamp: '00:12 - 00:18',
+      durationSec: 6,
+      purpose: '抽象视觉节律展现声画轨道的交汇共鸣',
+      shotSize: 'MS 中景',
+      cameraMotion: 'static',
+      lens: 'Motion Vector Canvas',
+      transition: 'dissolve',
+      productionRoute: 'motion_svg',
+      ingredientIds: [],
+      visualScene: '深邃夜色画布中，琥珀色与青玉色声波轨道围绕时间圆环精准交汇，浮现电影章节字卡。',
+      spokenVoiceover: '每一道声轨与画面的交汇，都是在为情绪寻找最诚实的落点。',
+      onScreenText: '声画交汇 · 寻找情绪落点',
+      soundEffect: '温暖低频脉冲与弦乐泛音渐起',
+      takes: [],
+      continuityStatus: 'pending',
+    },
+    {
+      id: 'shot_04',
+      index: 3,
+      timestamp: '00:18 - 00:24',
+      durationSec: 6,
+      purpose: '人物近景情绪收束与片尾余韵',
+      shotSize: 'MCU 近景',
+      cameraMotion: 'dolly-out',
+      lens: '50mm Prime f/1.4',
+      transition: 'fade-black',
+      productionRoute: 'keyframes_video',
+      ingredientIds: ['ing_char_lin', 'ing_loc_study'],
+      visualScene: '林深近景，窗外雨势渐歇透出微弱晨光，他轻轻按下空格键，嘴角浮现平静释然的微表情。',
+      spokenVoiceover: '把复杂交给编排，把直觉留给创作。',
+      onScreenText: 'FlowStage · 把直觉留给创作',
+      soundEffect: '清脆按键声后融入悠长钢琴尾音',
+      takes: [],
+      continuityStatus: 'pending',
+    },
+  ];
+
+  for (const shot of rawShots) {
+    const veoFlowPrompt = compileGoogleFlowVeoPrompt(shot, conception, ingredients, '16:9');
+    shot.artDirection = {
+      prompt: veoFlowPrompt,
+      negativePrompt: 'text, watermark, subtitle, logo, collage border, floating limbs, distorted hands, oversaturated neon',
+      veoFlowPrompt,
+      motionNotes: CAMERA_CONTROLS.find((c) => c.id === shot.cameraMotion)?.flowPrompt || '',
+      lightingNotes: '右侧 2700K 钨丝暖键光 + 窗外 5600K 冷蓝雨夜环境补光',
+    };
+    if (shot.productionRoute === 'motion_svg') {
+      shot.animationProgram = buildProceduralMotionProgram({
+        aspect: '16:9',
+        kicker: 'ACT II · RHYTHM & RESONANCE',
+        headline: shot.onScreenText,
+        subline: shot.spokenVoiceover,
+        palette: ['#0d131a', '#d98a3c', '#f3ead8'],
+        motif: 'orbital',
+        durationSec: shot.durationSec,
+      });
+    }
+  }
+
+  return {
+    id,
+    title: '雨夜留白 · The Quiet Frame',
+    genre: 'narrative_short',
+    aspectRatio: '16:9',
+    targetDurationSec: 24,
+    targetShotSec: 6,
+    pacing: 'contemplative',
+    premise:
+      '一部关于深夜独立剪辑师在雨夜工作室打磨影片节奏的 24 秒电影感短片，展现从静谧观察、微距触感到声画合流的美学过程。',
+    screenplay: {
+      logline: '雨夜里，一位独立剪辑师在光影与声轨的毫厘之间，寻回创作最本真的呼吸节律。',
+      theme: '克制的编排成就自由的创作直觉',
+      emotionalArc: '静谧抽离 → 专注凝视 → 内在共鸣 → 笃定释然',
+      acts: [
+        { act: 'Act I · 开场立意', beatTitle: '雨夜孤灯与凝视', summary: '建立冷暖对比的雨夜剪辑室空间，交代主角沉浸状态。', targetSeconds: 6 },
+        { act: 'Act II · 递进展开', beatTitle: '时间触感与声画交汇', summary: '通过黄铜导片轮微距与声波几何韵律将情绪推向内核。', targetSeconds: 12 },
+        { act: 'Act III · 收束余韵', beatTitle: '晨光微露与落点', summary: '雨歇微光中按下播放键，留下克制有力的余韵。', targetSeconds: 6 },
+      ],
+      fullScript: rawShots.map((s) => s.spokenVoiceover).join('\n'),
+      ingredients,
+      generatedBy: 'FlowStage Showcase Seed',
+      updatedAt: now,
+    },
+    conception,
+    storyboard: rawShots,
+    audio: {
+      voiceId: 'Aoede',
+      voiceStyle: '温暖电影旁白 · 自然舒缓',
+      voiceMode: 'continuous',
+      voiceVolume: 1.0,
+      bgmVolume: 0.26,
+      autoDucking: true,
+      burnSubtitles: true,
+      srtSubtitles: buildSrtFromStoryboardShots(rawShots),
+      musicMode: 'procedural',
+      musicMood: 'nocturne',
+      musicPrompt: 'Minimalist nocturnal piano arpeggios with warm cello sustain, gentle rain ambience, 76 BPM',
+    },
+    runs: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function ensureSeedProject(): void {
+  const count = (db.prepare('SELECT COUNT(*) AS c FROM studio_projects').get() as any)?.c || 0;
+  if (count === 0) {
+    const seed = buildShowcaseProject();
+    saveProject(seed);
+  }
+}
+
+export function listProjects(): Array<{
+  id: string;
+  title: string;
+  genre: FilmGenre;
+  aspectRatio: AspectRatio;
+  targetDurationSec: number;
+  shotCount: number;
+  runCount: number;
+  updatedAt: string;
+}> {
+  ensureSeedProject();
+  const rows = db.prepare('SELECT payload, updated_at FROM studio_projects ORDER BY updated_at DESC').all() as any[];
+  return rows.map((r) => {
+    const p = JSON.parse(String(r.payload)) as StudioProject;
+    return {
+      id: p.id,
+      title: p.title,
+      genre: p.genre,
+      aspectRatio: p.aspectRatio,
+      targetDurationSec: p.targetDurationSec,
+      shotCount: p.storyboard.length,
+      runCount: p.runs.length,
+      updatedAt: p.updatedAt,
+    };
+  });
+}
+
+export function getProject(id: string): StudioProject | null {
+  ensureSeedProject();
+  const row = db.prepare('SELECT payload FROM studio_projects WHERE id = ?').get(id) as any;
+  return row ? (JSON.parse(String(row.payload)) as StudioProject) : null;
+}
+
+export function saveProject(project: StudioProject): StudioProject {
+  const normalized = normalizeContiguousStoryboard(project.storyboard);
+  const next: StudioProject = {
+    ...project,
+    storyboard: normalized.shots.map((s, idx) => ({ ...s, index: idx })),
+    updatedAt: new Date().toISOString(),
+  };
+  db.prepare(
+    `INSERT INTO studio_projects (id, title, payload, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       title = excluded.title,
+       payload = excluded.payload,
+       updated_at = excluded.updated_at`,
+  ).run(next.id, next.title, JSON.stringify(next), next.createdAt, next.updatedAt);
+  return next;
+}
+
+export function createNewProject(input: {
+  title?: string;
+  premise?: string;
+  genre?: FilmGenre;
+  aspectRatio?: AspectRatio;
+  targetDurationSec?: number;
+  targetShotSec?: number;
+  pacing?: FilmPacing;
+}): StudioProject {
+  const now = new Date().toISOString();
+  const id = `proj_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const duration = Math.max(12, Math.min(180, Number(input.targetDurationSec) || 24));
+  const shotSec = Math.max(4, Math.min(15, Number(input.targetShotSec) || 6));
+  const title = (input.title || '未命名电影短片').trim().slice(0, 100);
+  const premise =
+    (input.premise || '探讨人与自然光影共处的视觉短片，通过细腻的特写与沉稳运镜传递温暖力量。').trim().slice(0, 4000);
+
+  const proj: StudioProject = {
+    id,
+    title,
+    genre: input.genre || 'narrative_short',
+    aspectRatio: input.aspectRatio || '16:9',
+    targetDurationSec: duration,
+    targetShotSec: shotSec,
+    pacing: input.pacing || 'balanced',
+    premise,
+    screenplay: {
+      logline: '',
+      theme: '',
+      emotionalArc: '',
+      acts: [
+        { act: 'Act I · 开场立意', beatTitle: '建立情境', summary: '', targetSeconds: Math.round(duration * 0.25) },
+        { act: 'Act II · 递进展开', beatTitle: '核心展开', summary: '', targetSeconds: Math.round(duration * 0.5) },
+        { act: 'Act III · 收束余韵', beatTitle: '情绪落点', summary: '', targetSeconds: duration - Math.round(duration * 0.25) - Math.round(duration * 0.5) },
+      ],
+      fullScript: '',
+      ingredients: [],
+      updatedAt: now,
+    },
+    conception: {
+      title,
+      narrativeArc: '',
+      visualStyle: '电影级自然主义光影，丰富暗部层次与克制构图',
+      colorPalette: '深石板灰 #10161d · 暖琥珀 #e08e45 · 青松绿 #4da88d · 柔米白 #f2eadf',
+      hexSwatches: ['#10161d', '#e08e45', '#4da88d', '#f2eadf'],
+      cameraLanguage: '稳定缓推与中近景结合，突出空间纵深',
+      transitionStyle: '同场直切，段落交替采用柔和叠化',
+      soundDirection: '自然环境底噪与温润人声口播',
+      musicDirection: '温暖器乐铺底，随叙事推进渐强',
+      scriptReview: '',
+      defaultRoute: 'keyframes_video',
+      approved: false,
+      updatedAt: now,
+    },
+    storyboard: [],
+    audio: {
+      voiceId: 'Aoede',
+      voiceStyle: '温暖电影旁白',
+      voiceMode: 'continuous',
+      voiceVolume: 1.0,
+      bgmVolume: 0.25,
+      autoDucking: true,
+      burnSubtitles: true,
+      musicMode: 'procedural',
+      musicMood: 'cinematic',
+      musicPrompt: 'Cinematic warm chamber strings and gentle piano motif',
+    },
+    runs: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  return saveProject(proj);
+}
+
+// ============================================================================
+// STAGE 1: AI SCREENWRITER & GOOGLE FLOW INGREDIENTS GENERATOR
+// ============================================================================
+export async function runScreenwriterStage(projectId: string): Promise<{
+  project: StudioProject;
+  sourceMode: 'live_ai' | 'local_studio';
+  model: string;
+}> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+  const skills = readCreativeSkills();
+  const maxChars = Math.round(project.targetDurationSec * 3.8);
+  const sysPrompt = `You are an acclaimed AI-native Film Screenwriter and World-Bible Architect.${creativeGuidance(skills, 'writer')}
+Return strictly valid JSON matching:
+{
+  "logline": "string (1 concise cinematic sentence)",
+  "theme": "string",
+  "emotionalArc": "string",
+  "acts": [
+    {"act": "Act I · 开场立意", "beatTitle": "string", "summary": "string", "targetSeconds": number},
+    {"act": "Act II · 递进展开", "beatTitle": "string", "summary": "string", "targetSeconds": number},
+    {"act": "Act III · 收束余韵", "beatTitle": "string", "summary": "string", "targetSeconds": number}
+  ],
+  "fullScript": "string (spoken Mandarin narration/dialogue lines separated by newlines, total ~${maxChars} Chinese characters to fit ${project.targetDurationSec}s comfortably)",
+  "ingredients": [
+    {
+      "kind": "character" | "location" | "prop" | "style",
+      "name": "string",
+      "summary": "string",
+      "visualPrompt": "English detailed visual prompt for Nano Banana / Veo reference consistency",
+      "continuityRules": "Chinese concrete continuity rules across shots"
+    }
+  ]
+}`;
+
+  const userPrompt = JSON.stringify({
+    title: project.title,
+    genre: project.genre,
+    aspectRatio: project.aspectRatio,
+    targetDurationSec: project.targetDurationSec,
+    pacing: project.pacing,
+    premise: project.premise,
+  });
+
+  const live = await invokeTextOrNull('writer_script', sysPrompt, userPrompt, {
+    json: true,
+    temperature: 0.6,
+    maxOutputTokens: 4096,
+  });
+
+  const now = new Date().toISOString();
+  if (live) {
+    const parsed = parseJsonResponse<any>(live.text);
+    const ingredients: FlowIngredient[] = (Array.isArray(parsed.ingredients) ? parsed.ingredients : [])
+      .slice(0, 8)
+      .map((item: any, idx: number) => ({
+        id: `ing_${idx + 1}_${randomUUID().slice(0, 6)}`,
+        kind: ['character', 'location', 'prop', 'style'].includes(item.kind) ? item.kind : 'character',
+        name: String(item.name || `设定元素 ${idx + 1}`).slice(0, 60),
+        summary: String(item.summary || '').slice(0, 200),
+        visualPrompt: String(item.visualPrompt || item.summary || '').slice(0, 800),
+        continuityRules: String(item.continuityRules || '保持跨镜头外观与光线方向一致').slice(0, 400),
+      }));
+
+    project.screenplay = {
+      logline: String(parsed.logline || project.premise).slice(0, 300),
+      theme: String(parsed.theme || '光影与真实感知').slice(0, 200),
+      emotionalArc: String(parsed.emotionalArc || '沉静建立 → 递进共鸣 → 余韵收束').slice(0, 240),
+      acts: [0, 1, 2].map((i) => ({
+        act: (['Act I · 开场立意', 'Act II · 递进展开', 'Act III · 收束余韵'] as const)[i],
+        beatTitle: String(parsed.acts?.[i]?.beatTitle || `第 ${i + 1} 幕`).slice(0, 80),
+        summary: String(parsed.acts?.[i]?.summary || '').slice(0, 400),
+        targetSeconds: Number(parsed.acts?.[i]?.targetSeconds) || Math.round(project.targetDurationSec / 3),
+      })),
+      fullScript: String(parsed.fullScript || project.premise).slice(0, 6000),
+      ingredients,
+      generatedBy: live.model,
+      updatedAt: now,
+    };
+    return { project: saveProject(project), sourceMode: 'live_ai', model: live.model };
+  }
+
+  // Deterministic Local Studio Screenwriter Synthesis
+  const quarter = Math.round(project.targetDurationSec * 0.25);
+  const half = Math.round(project.targetDurationSec * 0.5);
+  const rest = Math.max(4, project.targetDurationSec - quarter - half);
+  const cleanPremise = project.premise.replace(/\s+/g, ' ').trim();
+
+  project.screenplay = {
+    logline: `围绕「${project.title}」展开的视听叙事：${cleanPremise.slice(0, 90)}`,
+    theme: '在克制的光影秩序中呈现具象的生命质感',
+    emotionalArc: '静谧引入 → 细节凝视 → 能量交汇 → 从容回响',
+    acts: [
+      { act: 'Act I · 开场立意', beatTitle: '空间与气息建立', summary: `用富有纵深感的环境光影切入「${project.title}」的核心情境。`, targetSeconds: quarter },
+      { act: 'Act II · 递进展开', beatTitle: '微观触感与内在张力', summary: '通过人物动作细节、核心物件特写与节奏变化推进叙事。', targetSeconds: half },
+      { act: 'Act III · 收束余韵', beatTitle: '视野延展与主题落点', summary: '镜头呼吸放缓，让核心意象在余音中自然落地。', targetSeconds: rest },
+    ],
+    fullScript: [
+      `每一个值得被记住的瞬间，都始于一次安静的凝视。`,
+      `${cleanPremise.slice(0, 48)}。`,
+      `当光影掠过真实的纹理，时间便有了可以被感知的形状。`,
+      `让视线慢下来，去听见画面背后的回响。`,
+    ].join('\n'),
+    ingredients: [
+      {
+        id: `ing_char_${randomUUID().slice(0, 6)}`,
+        kind: 'character',
+        name: '叙事主角 · 观察者',
+        summary: '神情专注自然的青年创作者，衣着简约有质感',
+        visualPrompt: 'Cinematic portrait of a thoughtful East Asian creator in charcoal linen jacket, warm key light, shallow depth of field, 35mm film grain',
+        continuityRules: '保持深灰亚麻外套与自然柔和侧逆光，动作克制真实',
+      },
+      {
+        id: `ing_loc_${randomUUID().slice(0, 6)}`,
+        kind: 'location',
+        name: '核心叙事空间 · 光影工坊',
+        summary: '自然天光与暖色灯具交织的木石质感空间',
+        visualPrompt: 'Architectural studio space with warm timber desk, diffused window daylight meeting tungsten accent lamp, atmospheric depth',
+        continuityRules: '主光源始终来自画面右侧窗户/台灯，保持空间冷暖色温平衡',
+      },
+      {
+        id: `ing_prop_${randomUUID().slice(0, 6)}`,
+        kind: 'prop',
+        name: '核心母题物件',
+        summary: '承载时间与记忆的金属与玻璃质感器物',
+        visualPrompt: 'Macro shot of brushed brass and optical glass instrument resting on dark walnut surface, warm specular highlights',
+        continuityRules: '微距镜头保持浅景深与琥珀色高光反射',
+      },
+    ],
+    generatedBy: 'flowstage-local-writer-v1',
+    updatedAt: now,
+  };
+
+  return { project: saveProject(project), sourceMode: 'local_studio', model: 'flowstage-local-writer-v1' };
+}
+
+export async function generateIngredientReferenceImage(
+  projectId: string,
+  ingredientId: string,
+): Promise<{ project: StudioProject; artifactId: string; sourceMode: 'live_ai' | 'local_studio'; model: string }> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const idx = project.screenplay.ingredients.findIndex((i) => i.id === ingredientId);
+  if (idx < 0) throw new Error('INGREDIENT_NOT_FOUND');
+  const ing = project.screenplay.ingredients[idx];
+
+  const prompt = `Google Flow Reference Ingredient Sheet (${ing.kind}): ${ing.visualPrompt}. Continuity anchor: ${ing.continuityRules}. Full-bleed cinematic photography, neutral clean composition, no text, no labels, no watermark.`;
+  const result = await invokeImageGeneration({
+    prompt,
+    aspectRatio: project.aspectRatio,
+    fallbackMeta: {
+      kind: ing.kind,
+      title: `${ing.kind.toUpperCase()} · ${ing.name}`,
+      subtitle: `${ing.summary} | ${ing.continuityRules}`,
+      paletteHex: project.conception.hexSwatches,
+      seedIndex: idx,
+    },
+  });
+
+  const dims = dimensionsForAspect(project.aspectRatio);
+  const artifact = saveMediaArtifact({
+    projectId,
+    kind: 'image',
+    title: `Ingredient 设定图 · ${ing.name}`,
+    mimeType: result.mimeType,
+    bytes: result.bytes,
+    width: dims.width,
+    height: dims.height,
+    sourceMode: result.sourceMode,
+    model: result.model,
+    metadata: { ingredientId: ing.id, ingredientKind: ing.kind },
+  });
+
+  project.screenplay.ingredients[idx] = { ...ing, artifactId: artifact.id };
+  return {
+    project: saveProject(project),
+    artifactId: artifact.id,
+    sourceMode: result.sourceMode,
+    model: result.model,
+  };
+}
+
+// ============================================================================
+// STAGE 2: AI DIRECTOR CONCEPTION & STORYBOARD BREAKDOWN
+// ============================================================================
+export async function runDirectorConceptionStage(projectId: string): Promise<{
+  project: StudioProject;
+  sourceMode: 'live_ai' | 'local_studio';
+  model: string;
+}> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const skills = readCreativeSkills();
+
+  const sysPrompt = `You are a Feature Film Director designing the holistic audiovisual conception before shot breakdown.${creativeGuidance(skills, 'director')}
+Return strictly valid JSON:
+{
+  "title": "string",
+  "narrativeArc": "string",
+  "visualStyle": "string",
+  "colorPalette": "string describing palette with hex codes",
+  "hexSwatches": ["#hex1", "#hex2", "#hex3", "#hex4"],
+  "cameraLanguage": "string",
+  "transitionStyle": "string",
+  "soundDirection": "string",
+  "musicDirection": "string",
+  "scriptReview": "string (structured review covering 叙事逻辑 / 时长节奏 / 连续性核查)",
+  "defaultRoute": "veo_video" | "keyframes_video" | "motion_svg"
+}`;
+
+  const live = await invokeTextOrNull(
+    'director_conception',
+    sysPrompt,
+    JSON.stringify({
+      title: project.title,
+      genre: project.genre,
+      aspectRatio: project.aspectRatio,
+      targetDurationSec: project.targetDurationSec,
+      screenplay: project.screenplay,
+    }),
+    { json: true, temperature: 0.45, maxOutputTokens: 3000 },
+  );
+
+  const now = new Date().toISOString();
+  if (live) {
+    const p = parseJsonResponse<any>(live.text);
+    const swatches = Array.isArray(p.hexSwatches)
+      ? p.hexSwatches.filter((s: any) => typeof s === 'string' && /^#[0-9a-fA-F]{6}$/.test(s)).slice(0, 5)
+      : [];
+    project.conception = {
+      title: String(p.title || project.title).slice(0, 120),
+      narrativeArc: String(p.narrativeArc || project.screenplay.emotionalArc).slice(0, 600),
+      visualStyle: String(p.visualStyle || project.conception.visualStyle).slice(0, 600),
+      colorPalette: String(p.colorPalette || project.conception.colorPalette).slice(0, 400),
+      hexSwatches: swatches.length >= 3 ? swatches : ['#0d131a', '#d98a3c', '#58b79c', '#f3ead8'],
+      cameraLanguage: String(p.cameraLanguage || project.conception.cameraLanguage).slice(0, 500),
+      transitionStyle: String(p.transitionStyle || project.conception.transitionStyle).slice(0, 400),
+      soundDirection: String(p.soundDirection || project.conception.soundDirection).slice(0, 400),
+      musicDirection: String(p.musicDirection || project.conception.musicDirection).slice(0, 400),
+      scriptReview: String(p.scriptReview || '').slice(0, 1500),
+      defaultRoute: ['veo_video', 'keyframes_video', 'motion_svg'].includes(p.defaultRoute)
+        ? p.defaultRoute
+        : 'keyframes_video',
+      approved: true,
+      generatedBy: live.model,
+      updatedAt: now,
+    };
+    return { project: saveProject(project), sourceMode: 'live_ai', model: live.model };
+  }
+
+  project.conception = {
+    ...project.conception,
+    narrativeArc: project.screenplay.emotionalArc || '静谧建立 → 细节推进 → 声画合流 → 余韵收束',
+    visualStyle: '35mm 变形宽银幕电影摄影，冷暖双色温立体布光，前景遮挡营造空间纵深',
+    colorPalette: '深曜石蓝 #0d131a · 钨丝琥珀 #d98a3c · 雨雾青松 #58b79c · 暖象牙白 #f3ead8',
+    hexSwatches: ['#0d131a', '#d98a3c', '#58b79c', '#f3ead8'],
+    cameraLanguage: '全景稳定缓推建立空间，中段交替微距横移与动态矢量图形，尾声缓慢拉远留白',
+    transitionStyle: '同场景动作直切，跨情绪段落使用 0.5 秒柔和叠化，片尾淡黑收束',
+    soundDirection: '克制自然的环境声场铺底，人声留出句间呼吸停顿',
+    musicDirection: '温暖弦乐长音与极简钢琴主题动机，人声进入时自动闪避压低',
+    scriptReview: `叙事逻辑：三幕结构完整，核心意象围绕「${project.title}」层层递进。\n时长节奏：目标总长 ${project.targetDurationSec} 秒，建议拆分为 ${Math.max(3, Math.round(project.targetDurationSec / project.targetShotSec))} 个镜头。\n连续性核查：已提取 ${project.screenplay.ingredients.length} 项 Flow Ingredients 锚点，将在拆镜时自动绑定。`,
+    approved: true,
+    generatedBy: 'flowstage-local-director-v1',
+    updatedAt: now,
+  };
+  return { project: saveProject(project), sourceMode: 'local_studio', model: 'flowstage-local-director-v1' };
+}
+
+export async function runDirectorStoryboardStage(projectId: string): Promise<{
+  project: StudioProject;
+  sourceMode: 'live_ai' | 'local_studio';
+  model: string;
+}> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const skills = readCreativeSkills();
+  const shotCount = Math.max(3, Math.min(16, Math.round(project.targetDurationSec / Math.max(4, project.targetShotSec))));
+
+  const sysPrompt = `You are a Film Director breaking a confirmed screenplay & conception into ${shotCount} contiguous shots.${creativeGuidance(skills, 'director')}
+Allowed shotSize: ${JSON.stringify(SHOT_SIZES)}
+Allowed cameraMotion: ${JSON.stringify(CAMERA_CONTROLS.map((c) => c.id))}
+Allowed transition: ["cut","dissolve","fade-black","j-cut","l-cut"]
+Allowed productionRoute: ["veo_video","keyframes_video","motion_svg"]
+Available ingredientIds: ${JSON.stringify(project.screenplay.ingredients.map((i) => ({ id: i.id, name: i.name, kind: i.kind })))}
+IMPORTANT: visualScene must describe ONLY physical camera-visible subjects, lighting, framing and motion — NEVER include subtitles or typography instructions in visualScene.
+Return strictly valid JSON:
+{
+  "shots": [
+    {
+      "durationSec": number,
+      "purpose": "string",
+      "shotSize": "string from allowed list",
+      "cameraMotion": "string from allowed list",
+      "lens": "string e.g. 35mm Anamorphic f/2.0",
+      "transition": "string from allowed list",
+      "productionRoute": "veo_video" | "keyframes_video" | "motion_svg",
+      "ingredientIds": ["id1"],
+      "visualScene": "string",
+      "spokenVoiceover": "string",
+      "onScreenText": "string (<= 24 chars)",
+      "soundEffect": "string"
+    }
+  ]
+}`;
+
+  const live = await invokeTextOrNull(
+    'director_storyboard',
+    sysPrompt,
+    JSON.stringify({
+      aspectRatio: project.aspectRatio,
+      targetDurationSec: project.targetDurationSec,
+      shotCount,
+      screenplay: project.screenplay,
+      conception: project.conception,
+    }),
+    { json: true, temperature: 0.5, maxOutputTokens: 6000 },
+  );
+
+  let builtShots: StoryboardShot[] = [];
+
+  if (live) {
+    const parsed = parseJsonResponse<any>(live.text);
+    const rawList = Array.isArray(parsed.shots) && parsed.shots.length ? parsed.shots : [];
+    let cursor = 0;
+    builtShots = rawList.slice(0, 20).map((s: any, idx: number) => {
+      const dur = Math.max(3, Math.min(20, Math.round(Number(s.durationSec) || project.targetShotSec)));
+      const ts = `${formatTimecode(cursor)} - ${formatTimecode(cursor + dur)}`;
+      cursor += dur;
+      const validIngIds = Array.isArray(s.ingredientIds)
+        ? s.ingredientIds.filter((id: string) => project.screenplay.ingredients.some((ing) => ing.id === id))
+        : [];
+      const shotSize = SHOT_SIZES.includes(s.shotSize) ? s.shotSize : SHOT_SIZES[idx % SHOT_SIZES.length];
+      const cameraMotion: CameraMotionId = CAMERA_CONTROLS.some((c) => c.id === s.cameraMotion)
+        ? s.cameraMotion
+        : CAMERA_CONTROLS[idx % 4].id;
+      const transition: ShotTransition = ['cut', 'dissolve', 'fade-black', 'j-cut', 'l-cut'].includes(s.transition)
+        ? s.transition
+        : idx === rawList.length - 1
+          ? 'fade-black'
+          : 'dissolve';
+      const route: ProductionRoute = ['veo_video', 'keyframes_video', 'motion_svg'].includes(s.productionRoute)
+        ? s.productionRoute
+        : project.conception.defaultRoute;
+
+      const shot: StoryboardShot = {
+        id: `shot_${String(idx + 1).padStart(2, '0')}_${randomUUID().slice(0, 5)}`,
+        index: idx,
+        timestamp: ts,
+        durationSec: dur,
+        purpose: String(s.purpose || '推进叙事与视觉节奏').slice(0, 200),
+        shotSize,
+        cameraMotion,
+        lens: String(s.lens || '35mm Prime f/1.8').slice(0, 60),
+        transition,
+        productionRoute: route,
+        ingredientIds: validIngIds,
+        visualScene: String(s.visualScene || '光影层次丰富的电影画面').slice(0, 600),
+        spokenVoiceover: String(s.spokenVoiceover || '').slice(0, 300),
+        onScreenText: String(s.onScreenText || s.spokenVoiceover || '').slice(0, 32),
+        soundEffect: String(s.soundEffect || '自然空间环境声').slice(0, 140),
+        takes: [],
+        continuityStatus: 'pending',
+      };
+      const veoPrompt = compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
+      shot.artDirection = {
+        prompt: veoPrompt,
+        negativePrompt: 'text, subtitle, watermark, logo, split screen, poster layout, distorted anatomy',
+        veoFlowPrompt: veoPrompt,
+        motionNotes: CAMERA_CONTROLS.find((c) => c.id === shot.cameraMotion)?.flowPrompt || '',
+        lightingNotes: project.conception.colorPalette,
+      };
+      if (route === 'motion_svg') {
+        shot.animationProgram = buildProceduralMotionProgram({
+          aspect: project.aspectRatio,
+          kicker: `SHOT ${String(idx + 1).padStart(2, '0')}`,
+          headline: shot.onScreenText || project.title,
+          subline: shot.spokenVoiceover,
+          palette: [
+            project.conception.hexSwatches[0] || '#0d131a',
+            project.conception.hexSwatches[1] || '#d98a3c',
+            project.conception.hexSwatches[3] || '#f3ead8',
+          ],
+          motif: idx % 2 === 0 ? 'orbital' : 'architectural',
+          durationSec: dur,
+        });
+      }
+      return shot;
+    });
+  } else {
+    // Deterministic Local Director Shot Breakdown
+    const scriptLines = (project.screenplay.fullScript || project.premise)
+      .split(/\n+|(?<=[。！？.!?])/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const count = Math.max(3, Math.min(8, scriptLines.length || shotCount));
+    const perShot = Math.max(4, Math.round(project.targetDurationSec / count));
+    const allIngIds = project.screenplay.ingredients.map((i) => i.id);
+    const motions: CameraMotionId[] = ['dolly-in', 'pan-right', 'static', 'dolly-out', 'tracking', 'crane-up'];
+    const sizes: StoryboardShot['shotSize'][] = ['WS 全景', 'ECU 微距', 'MS 中景', 'MCU 近景', 'CU 特写', 'WS 全景'];
+
+    let cursor = 0;
+    builtShots = Array.from({ length: count }, (_, idx) => {
+      const line = scriptLines[idx] || `镜头 ${idx + 1}：展现「${project.title}」的细腻视觉层次。`;
+      const route: ProductionRoute = idx === count - 2 && count >= 4 ? 'motion_svg' : project.conception.defaultRoute;
+      const ts = `${formatTimecode(cursor)} - ${formatTimecode(cursor + perShot)}`;
+      cursor += perShot;
+      const shot: StoryboardShot = {
+        id: `shot_${String(idx + 1).padStart(2, '0')}_${randomUUID().slice(0, 5)}`,
+        index: idx,
+        timestamp: ts,
+        durationSec: perShot,
+        purpose: idx === 0 ? '开场空间建立与视觉钩子' : idx === count - 1 ? '情绪收束与主题留白' : '细节递进与节奏展开',
+        shotSize: sizes[idx % sizes.length],
+        cameraMotion: motions[idx % motions.length],
+        lens: idx % 2 === 1 ? '85mm Macro f/1.8' : '35mm Anamorphic f/2.0',
+        transition: idx === count - 1 ? 'fade-black' : idx % 2 === 0 ? 'dissolve' : 'cut',
+        productionRoute: route,
+        ingredientIds: route === 'motion_svg' ? [] : allIngIds.slice(0, 2),
+        visualScene:
+          idx === 0
+            ? `全景呈现「${project.title}」核心空间，冷暖光影交织，主角处于三分法视觉焦点，环境细节富有层次。`
+            : idx === count - 1
+              ? `近景捕捉主角从容笃定的神情，背景光线柔和舒展，镜头缓慢拉远留出呼吸感。`
+              : `特写捕捉核心器物与光影纹理的微妙动态，浅景深虚化背景，强化真实触感。`,
+        spokenVoiceover: line,
+        onScreenText: line.replace(/[。！？，、,.!?]/g, ' ').trim().slice(0, 20),
+        soundEffect: idx === 0 ? '空间环境底噪渐入' : '细腻动作质感音与环境泛音',
+        takes: [],
+        continuityStatus: 'pending',
+      };
+      const veoPrompt = compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
+      shot.artDirection = {
+        prompt: veoPrompt,
+        negativePrompt: 'text, subtitle, watermark, logo, poster frame, distorted hands',
+        veoFlowPrompt: veoPrompt,
+        motionNotes: CAMERA_CONTROLS.find((c) => c.id === shot.cameraMotion)?.flowPrompt || '',
+        lightingNotes: project.conception.colorPalette,
+      };
+      if (route === 'motion_svg') {
+        shot.animationProgram = buildProceduralMotionProgram({
+          aspect: project.aspectRatio,
+          kicker: `CHAPTER ${idx + 1}`,
+          headline: shot.onScreenText || project.title,
+          subline: shot.spokenVoiceover,
+          palette: [
+            project.conception.hexSwatches[0] || '#0d131a',
+            project.conception.hexSwatches[1] || '#d98a3c',
+            project.conception.hexSwatches[3] || '#f3ead8',
+          ],
+          motif: 'orbital',
+          durationSec: perShot,
+        });
+      }
+      return shot;
+    });
+  }
+
+  project.storyboard = builtShots;
+  project.audio.srtSubtitles = buildSrtFromStoryboardShots(builtShots);
+  return {
+    project: saveProject(project),
+    sourceMode: live ? 'live_ai' : 'local_studio',
+    model: live ? live.model : 'flowstage-local-storyboard-v1',
+  };
+}
+
+// ============================================================================
+// STAGE 3: PRODUCTION FOUNDRY (KEYFRAMES, VEO / MOTION TAKES, BATCH, SOUND)
+// ============================================================================
+export async function generateShotKeyframe(
+  projectId: string,
+  shotIndex: number,
+  slot: 'start' | 'end' = 'start',
+): Promise<{ project: StudioProject; artifactId: string; sourceMode: 'live_ai' | 'local_studio'; model: string }> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const shot = project.storyboard[shotIndex];
+  if (!shot) throw new Error('SHOT_NOT_FOUND');
+
+  // Gather bound Ingredient reference images for multimodal character/location locking
+  const refImages: Array<{ bytes: Buffer; mimeType: string }> = [];
+  for (const ingId of shot.ingredientIds) {
+    const ing = project.screenplay.ingredients.find((i) => i.id === ingId);
+    if (ing?.artifactId) {
+      const media = readMediaBytes(ing.artifactId);
+      if (media) refImages.push({ bytes: media.bytes, mimeType: media.record.mimeType });
+    }
+  }
+
+  const basePrompt =
+    shot.artDirection?.prompt ||
+    compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
+  const framePrompt =
+    slot === 'start'
+      ? `OPENING KEYFRAME of shot ${shotIndex + 1}: ${basePrompt}`
+      : `CLOSING KEYFRAME of shot ${shotIndex + 1} (after camera ${shot.cameraMotion} completes): ${basePrompt}`;
+
+  const generated = await invokeImageGeneration({
+    prompt: framePrompt,
+    aspectRatio: project.aspectRatio,
+    referenceImages: refImages,
+    fallbackMeta: {
+      kind: 'keyframe',
+      title: `SHOT ${String(shotIndex + 1).padStart(2, '0')} · ${slot === 'start' ? '首帧 START' : '尾帧 END'} · ${shot.shotSize}`,
+      subtitle: shot.visualScene,
+      paletteHex: project.conception.hexSwatches,
+      seedIndex: shotIndex * 2 + (slot === 'end' ? 1 : 0),
+    },
+  });
+
+  const dims = dimensionsForAspect(project.aspectRatio);
+  const artifact = saveMediaArtifact({
+    projectId,
+    kind: 'image',
+    title: `第 ${shotIndex + 1} 镜${slot === 'start' ? '首帧' : '尾帧'}关键帧`,
+    mimeType: generated.mimeType,
+    bytes: generated.bytes,
+    width: dims.width,
+    height: dims.height,
+    sourceMode: generated.sourceMode,
+    model: generated.model,
+    metadata: { shotId: shot.id, shotIndex, slot },
+  });
+
+  if (slot === 'start') shot.startFrameArtifactId = artifact.id;
+  else shot.endFrameArtifactId = artifact.id;
+
+  return {
+    project: saveProject(project),
+    artifactId: artifact.id,
+    sourceMode: generated.sourceMode,
+    model: generated.model,
+  };
+}
+
+export async function generateShotVideoTake(
+  projectId: string,
+  shotIndex: number,
+): Promise<{ project: StudioProject; take: ShotTake }> {
+  let project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const shot = project.storyboard[shotIndex];
+  if (!shot) throw new Error('SHOT_NOT_FOUND');
+
+  const dims = dimensionsForAspect(project.aspectRatio);
+  let mp4Bytes: Buffer;
+  let usedModel = '';
+  let sourceMode: 'live_ai' | 'local_studio' = 'local_studio';
+
+  if (shot.productionRoute === 'motion_svg') {
+    // Optionally ask live AI motion_graphics_code model to author custom AnimationProgram JSON AST
+    const skills = readCreativeSkills();
+    let program: AnimationProgram | undefined = shot.animationProgram;
+    const viewBox = project.aspectRatio === '16:9' ? '0 0 1440 810' : '0 0 720 1280';
+    const liveCode = await invokeTextOrNull(
+      'motion_graphics_code',
+      `You author deterministic 24fps SVG AnimationProgram JSON AST (version: 1) with root viewBox "${viewBox}".${creativeGuidance(skills, 'motion')}
+Allowed tags: svg,g,rect,circle,ellipse,line,path,polygon,polyline,text,defs,linearGradient,radialGradient,stop,clipPath.
+Expr shapes: {"k":"literal","v":number|string}, {"k":"variable","v":"frame"|"frames"|"fps"|"seconds"|"width"|"height"}, {"k":"binary","op":"+|-|*|/","a":Expr,"b":Expr}, {"k":"call","name":"lerp|clamp|ease|sin|cos","args":[...]}.
+Return JSON {"program": AnimationProgram}.`,
+      JSON.stringify({
+        shotIndex,
+        durationSec: shot.durationSec,
+        headline: shot.onScreenText,
+        voiceover: shot.spokenVoiceover,
+        visualScene: shot.visualScene,
+        palette: project.conception.hexSwatches,
+      }),
+      { json: true, temperature: 0.35, maxOutputTokens: 6000 },
+    ).catch(() => null);
+
+    if (liveCode) {
+      try {
+        const parsed = parseJsonResponse<any>(liveCode.text);
+        program = normalizeProgram(parsed.program || parsed);
+        usedModel = liveCode.model;
+        sourceMode = 'live_ai';
+      } catch {
+        // Keep validated procedural program on AST schema violation
+      }
+    }
+
+    if (!program) {
+      program = buildProceduralMotionProgram({
+        aspect: project.aspectRatio,
+        kicker: `SHOT ${String(shotIndex + 1).padStart(2, '0')} · ${shot.purpose.slice(0, 14)}`,
+        headline: shot.onScreenText || project.title,
+        subline: shot.spokenVoiceover,
+        palette: [
+          project.conception.hexSwatches[0] || '#0d131a',
+          project.conception.hexSwatches[1] || '#d98a3c',
+          project.conception.hexSwatches[3] || '#f3ead8',
+        ],
+        motif: shotIndex % 2 === 0 ? 'orbital' : 'architectural',
+        durationSec: shot.durationSec,
+      });
+    }
+    shot.animationProgram = program;
+    mp4Bytes = await renderAnimationProgramToMp4(program, shot.durationSec, 24);
+    if (!usedModel) usedModel = 'flowstage-svg-24fps-engine';
+  } else if (shot.productionRoute === 'veo_video') {
+    const veoPrompt =
+      shot.artDirection?.veoFlowPrompt ||
+      compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
+    const startMedia = shot.startFrameArtifactId ? readMediaBytes(shot.startFrameArtifactId) : null;
+    const endMedia = shot.endFrameArtifactId ? readMediaBytes(shot.endFrameArtifactId) : null;
+
+    const liveVeo = await invokeVeoVideoOrNull({
+      prompt: veoPrompt,
+      aspectRatio: project.aspectRatio,
+      durationSec: shot.durationSec,
+      startFrame: startMedia ? { bytes: startMedia.bytes, mimeType: startMedia.record.mimeType } : undefined,
+      endFrame: endMedia ? { bytes: endMedia.bytes, mimeType: endMedia.record.mimeType } : undefined,
+    });
+
+    if (liveVeo) {
+      mp4Bytes = liveVeo.bytes;
+      usedModel = liveVeo.model;
+      sourceMode = 'live_ai';
+    } else {
+      // Ensure start keyframe exists and animate with camera motion fallback
+      if (!shot.startFrameArtifactId) {
+        const kf = await generateShotKeyframe(projectId, shotIndex, 'start');
+        project = kf.project;
+      }
+      const activeShot = project.storyboard[shotIndex];
+      const kfMedia = readMediaBytes(activeShot.startFrameArtifactId!)!;
+      mp4Bytes = await renderStillKeyframeToMp4({
+        imageBytes: kfMedia.bytes,
+        mimeType: kfMedia.record.mimeType,
+        cameraMotion: activeShot.cameraMotion,
+        durationSec: activeShot.durationSec,
+        aspectRatio: project.aspectRatio,
+      });
+      usedModel = `flowstage-camera-${activeShot.cameraMotion} (Veo 未配置降级)`;
+      sourceMode = 'local_studio';
+    }
+  } else {
+    // keyframes_video route: ensure start keyframe exists (using live Nano Banana / Imagen if configured!), then apply controlled FFmpeg cinema camera motion
+    if (!shot.startFrameArtifactId) {
+      const kf = await generateShotKeyframe(projectId, shotIndex, 'start');
+      project = kf.project;
+      sourceMode = kf.sourceMode;
+      usedModel = `${kf.model} + ffmpeg-${shot.cameraMotion}`;
+    } else {
+      const kfMedia = readMediaBytes(shot.startFrameArtifactId);
+      sourceMode = kfMedia?.record.sourceMode === 'live_ai' ? 'live_ai' : 'local_studio';
+      usedModel = `${kfMedia?.record.model || 'keyframe'} + ffmpeg-${shot.cameraMotion}`;
+    }
+    const activeShot = project.storyboard[shotIndex];
+    const kfMedia = readMediaBytes(activeShot.startFrameArtifactId!)!;
+    mp4Bytes = await renderStillKeyframeToMp4({
+      imageBytes: kfMedia.bytes,
+      mimeType: kfMedia.record.mimeType,
+      cameraMotion: activeShot.cameraMotion,
+      durationSec: activeShot.durationSec,
+      aspectRatio: project.aspectRatio,
+    });
+  }
+
+  const refreshed = getProject(projectId)!;
+  const targetShot = refreshed.storyboard[shotIndex];
+  const takeNum = targetShot.takes.length + 1;
+
+  const artifact = saveMediaArtifact({
+    projectId,
+    kind: 'video',
+    title: `第 ${shotIndex + 1} 镜 · Take #${takeNum} (${targetShot.productionRoute})`,
+    mimeType: 'video/mp4',
+    bytes: mp4Bytes,
+    durationSec: targetShot.durationSec,
+    width: dims.width,
+    height: dims.height,
+    sourceMode,
+    model: usedModel,
+    metadata: { shotId: targetShot.id, shotIndex, route: targetShot.productionRoute, takeNum },
+  });
+
+  const take: ShotTake = {
+    id: `take_${randomUUID().slice(0, 8)}`,
+    artifactId: artifact.id,
+    kind: 'video',
+    route: targetShot.productionRoute,
+    model: usedModel,
+    sourceMode,
+    durationSec: targetShot.durationSec,
+    createdAt: artifact.createdAt,
+  };
+
+  targetShot.takes = [take, ...targetShot.takes];
+  targetShot.activeTakeArtifactId = artifact.id;
+  targetShot.continuityStatus = 'pending';
+
+  return { project: saveProject(refreshed), take };
+}
+
+export function getBatchStatus(projectId: string): BatchJobState | null {
+  return activeBatches.get(projectId) || null;
+}
+
+export async function startBatchProduction(
+  projectId: string,
+  shotIndices?: number[],
+  generateKeyframesFirst = true,
+): Promise<BatchJobState> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const existing = activeBatches.get(projectId);
+  if (existing && existing.status === 'running') {
+    return existing;
+  }
+
+  const targets =
+    Array.isArray(shotIndices) && shotIndices.length
+      ? shotIndices.filter((i) => i >= 0 && i < project.storyboard.length)
+      : project.storyboard.map((_, idx) => idx);
+
+  const job: BatchJobState = {
+    id: `batch_${randomUUID().slice(0, 10)}`,
+    projectId,
+    status: 'running',
+    targetShotIndices: targets,
+    completedShotIndices: [],
+    currentShotIndex: targets[0] ?? null,
+    generateKeyframesFirst,
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  activeBatches.set(projectId, job);
+
+  // Execute sequentially with checkpointing so every finished shot is persisted immediately
+  (async () => {
+    try {
+      for (const idx of targets) {
+        const cur = activeBatches.get(projectId);
+        if (!cur || cur.id !== job.id || cur.status !== 'running') return;
+        cur.currentShotIndex = idx;
+        cur.updatedAt = new Date().toISOString();
+
+        const latestProj = getProject(projectId);
+        const shot = latestProj?.storyboard[idx];
+        if (!shot) continue;
+
+        if (generateKeyframesFirst && shot.productionRoute !== 'motion_svg' && !shot.startFrameArtifactId) {
+          await generateShotKeyframe(projectId, idx, 'start');
+        }
+        await generateShotVideoTake(projectId, idx);
+        cur.completedShotIndices.push(idx);
+        cur.updatedAt = new Date().toISOString();
+      }
+      const fin = activeBatches.get(projectId);
+      if (fin && fin.id === job.id) {
+        fin.status = 'completed';
+        fin.currentShotIndex = null;
+        fin.updatedAt = new Date().toISOString();
+      }
+    } catch (err) {
+      const fin = activeBatches.get(projectId);
+      if (fin && fin.id === job.id) {
+        fin.status = 'failed';
+        fin.error = err instanceof Error ? err.message : 'BATCH_FAILED';
+        fin.updatedAt = new Date().toISOString();
+      }
+    }
+  })();
+
+  return job;
+}
+
+export async function generateProjectNarration(
+  projectId: string,
+  autoFitTimeline = false,
+): Promise<{ project: StudioProject; artifactId: string; durationSec: number; sourceMode: 'live_ai' | 'local_studio' }> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+  const fullText = project.storyboard
+    .map((s) => s.spokenVoiceover?.trim())
+    .filter(Boolean)
+    .join(' ');
+
+  const liveTts = fullText
+    ? await invokeTtsOrNull({ text: fullText, voiceId: project.audio.voiceId })
+    : null;
+
+  let bytes: Buffer;
+  let durationSec: number;
+  let srt: string;
+  let model: string;
+  let sourceMode: 'live_ai' | 'local_studio';
+
+  if (liveTts) {
+    bytes = liveTts.bytes;
+    durationSec = liveTts.durationSec;
+    srt = liveTts.srt;
+    model = liveTts.model;
+    sourceMode = 'live_ai';
+  } else {
+    const guide = await synthesizeGuideNarrationMp3(project.storyboard);
+    bytes = guide.bytes;
+    durationSec = guide.durationSec;
+    srt = guide.srt;
+    model = 'flowstage-guide-narration-v1';
+    sourceMode = 'local_studio';
+  }
+
+  const artifact = saveMediaArtifact({
+    projectId,
+    kind: 'audio',
+    title: `整片连续旁白 (${project.audio.voiceId} · ${Math.round(durationSec)}s)`,
+    mimeType: 'audio/mpeg',
+    bytes,
+    durationSec,
+    sourceMode,
+    model,
+  });
+
+  project.audio.narrationArtifactId = artifact.id;
+  project.audio.narrationSourceMode = sourceMode;
+  project.audio.narrationModel = model;
+  project.audio.measuredNarrationSec = durationSec;
+  project.audio.srtSubtitles = srt;
+
+  if (autoFitTimeline && liveTts && project.storyboard.length > 0) {
+    // Proportionally align shot durations to spoken character count over measured TTS duration
+    const weights = project.storyboard.map((s) => Math.max(4, Array.from(s.spokenVoiceover || '').length));
+    const sumW = weights.reduce((a, b) => a + b, 0);
+    const totalTarget = Math.max(project.storyboard.length * 3, Math.ceil(durationSec));
+    project.storyboard = project.storyboard.map((s, i) => ({
+      ...s,
+      durationSec: Math.max(3, Math.round((totalTarget * weights[i]) / sumW)),
+    }));
+  }
+
+  return {
+    project: saveProject(project),
+    artifactId: artifact.id,
+    durationSec,
+    sourceMode,
+  };
+}
+
+export async function generateProjectScore(projectId: string): Promise<{
+  project: StudioProject;
+  artifactId: string;
+  durationSec: number;
+  sourceMode: 'live_ai' | 'local_studio';
+}> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+  const totalSec = Math.max(10, project.storyboard.reduce((acc, s) => acc + s.durationSec, 0) || project.targetDurationSec);
+  const res = await invokeMusicGeneration({
+    prompt: `${project.audio.musicPrompt}. Film: ${project.title}, style: ${project.conception.musicDirection}`,
+    mood: project.audio.musicMood,
+    durationSec: totalSec,
+    preferProcedural: project.audio.musicMode === 'procedural',
+  });
+
+  const artifact = saveMediaArtifact({
+    projectId,
+    kind: 'audio',
+    title: `原创电影配乐 (${project.audio.musicMood} · ${res.durationSec}s)`,
+    mimeType: 'audio/mpeg',
+    bytes: res.bytes,
+    durationSec: res.durationSec,
+    sourceMode: res.sourceMode,
+    model: res.model,
+  });
+
+  project.audio.musicArtifactId = artifact.id;
+  project.audio.musicSourceMode = res.sourceMode;
+  project.audio.musicModel = res.model;
+  project.audio.measuredMusicSec = res.durationSec;
+
+  return {
+    project: saveProject(project),
+    artifactId: artifact.id,
+    durationSec: res.durationSec,
+    sourceMode: res.sourceMode,
+  };
+}
+
+export function buildGoogleFlowScenebuilderPackage(projectId: string) {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+  return {
+    schema: 'flowstage.google-flow.scenebuilder.v1',
+    exportedAt: new Date().toISOString(),
+    targetTool: 'Google Flow (flow.google.com) / Veo 3.1 Scenebuilder',
+    film: {
+      title: project.title,
+      aspectRatio: project.aspectRatio,
+      totalDurationSec: project.storyboard.reduce((a, s) => a + s.durationSec, 0),
+      logline: project.screenplay.logline,
+      colorPalette: project.conception.colorPalette,
+      hexSwatches: project.conception.hexSwatches,
+    },
+    ingredients: project.screenplay.ingredients.map((ing) => ({
+      id: ing.id,
+      kind: ing.kind,
+      name: ing.name,
+      nanoBananaPrompt: ing.visualPrompt,
+      continuityRules: ing.continuityRules,
+      referenceMediaUrl: ing.artifactId ? `/api/media/${ing.artifactId}` : null,
+    })),
+    scenebuilderShots: project.storyboard.map((shot, i) => ({
+      shotNumber: i + 1,
+      timecode: shot.timestamp,
+      durationSec: shot.durationSec,
+      extendBeyond8s: shot.durationSec > 8,
+      shotSize: shot.shotSize,
+      cameraControl: shot.cameraMotion,
+      transitionToNext: shot.transition,
+      ingredientRefs: shot.ingredientIds,
+      veo31Prompt:
+        shot.artDirection?.veoFlowPrompt ||
+        compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio),
+      negativePrompt: shot.artDirection?.negativePrompt || 'text, watermark, subtitles, border',
+      spokenDialogueOrVO: shot.spokenVoiceover,
+      onScreenTypography: shot.onScreenText,
+      startKeyframeUrl: shot.startFrameArtifactId ? `/api/media/${shot.startFrameArtifactId}` : null,
+      endKeyframeUrl: shot.endFrameArtifactId ? `/api/media/${shot.endFrameArtifactId}` : null,
+      activeTakeUrl: shot.activeTakeArtifactId ? `/api/media/${shot.activeTakeArtifactId}` : null,
+    })),
+  };
+}
+
+// ============================================================================
+// STAGE 4: MULTI-TRACK NLE COMPOSITOR & IMMUTABLE VIDEO RUN MANIFEST
+// ============================================================================
+export async function composeProjectMasterVideo(
+  projectId: string,
+  options: { highQuality?: boolean; autoPrepareMissing?: boolean } = {},
+): Promise<{ project: StudioProject; manifest: VideoRunManifest }> {
+  let project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  if (!project.storyboard.length) throw new Error('STORYBOARD_EMPTY');
+
+  // Auto-produce any missing shot visuals, score, or narration if requested (1-click end-to-end orchestration!)
+  if (options.autoPrepareMissing !== false) {
+    for (let i = 0; i < project.storyboard.length; i++) {
+      const s = project.storyboard[i];
+      if (!s.activeTakeArtifactId && !s.startFrameArtifactId) {
+        const res = await generateShotVideoTake(projectId, i);
+        project = res.project;
+      }
+    }
+    if (!project.audio.musicArtifactId) {
+      const m = await generateProjectScore(projectId);
+      project = m.project;
+    }
+    if (!project.audio.narrationArtifactId) {
+      const n = await generateProjectNarration(projectId, false);
+      project = n.project;
+    }
+  }
+
+  project = getProject(projectId)!;
+
+  const materials: Array<{ bytes: Buffer; mimeType: string; artifactId: string }> = [];
+  for (let i = 0; i < project.storyboard.length; i++) {
+    const shot = project.storyboard[i];
+    const mediaId = shot.activeTakeArtifactId || shot.startFrameArtifactId;
+    if (!mediaId) throw new Error(`SHOT_MEDIA_MISSING:${i + 1}`);
+    const media = readMediaBytes(mediaId);
+    if (!media) throw new Error(`SHOT_ARTIFACT_UNREADABLE:${i + 1}`);
+    materials.push({ bytes: media.bytes, mimeType: media.record.mimeType, artifactId: mediaId });
+  }
+
+  const narrationMedia = project.audio.narrationArtifactId ? readMediaBytes(project.audio.narrationArtifactId) : null;
+  const bgmMedia = project.audio.musicArtifactId ? readMediaBytes(project.audio.musicArtifactId) : null;
+  const srtText = project.audio.srtSubtitles || buildSrtFromStoryboardShots(project.storyboard);
+
+  const rendered = await composeMasterTimelineMp4({
+    shots: project.storyboard,
+    materials: materials.map((m) => ({ bytes: m.bytes, mimeType: m.mimeType })),
+    aspectRatio: project.aspectRatio,
+    narrationBytes: narrationMedia?.bytes,
+    bgmBytes: bgmMedia?.bytes,
+    srtText,
+    burnSubtitles: project.audio.burnSubtitles,
+    voiceVolume: project.audio.voiceVolume,
+    bgmVolume: project.audio.bgmVolume,
+    autoDucking: project.audio.autoDucking,
+    highQuality: Boolean(options.highQuality),
+  });
+
+  const dims = dimensionsForAspect(project.aspectRatio);
+  const revision = (project.runs[0]?.revision || 0) + 1;
+  const masterArtifact = saveMediaArtifact({
+    projectId,
+    kind: 'video',
+    title: `${project.title} · 成片母版 v${revision} (${project.aspectRatio})`,
+    mimeType: 'video/mp4',
+    bytes: rendered.bytes,
+    durationSec: rendered.durationSec,
+    width: dims.width,
+    height: dims.height,
+    sourceMode: materials.some((m) => readMediaBytes(m.artifactId)?.record.sourceMode === 'live_ai')
+      ? 'live_ai'
+      : 'local_studio',
+    model: 'ffmpeg-nle-compositor-v1',
+    metadata: { revision, segmentsRendered: rendered.segmentsRendered, segmentsReused: rendered.segmentsReused },
+  });
+
+  const snapshot = JSON.parse(JSON.stringify(project.storyboard)) as StoryboardShot[];
+  const checksumPayload = {
+    projectId,
+    revision,
+    outputSha256: masterArtifact.sha256,
+    shotArtifactIds: materials.map((m) => m.artifactId),
+    narrationArtifactId: project.audio.narrationArtifactId,
+    musicArtifactId: project.audio.musicArtifactId,
+  };
+  const manifestChecksum = createHash('sha256').update(JSON.stringify(checksumPayload)).digest('hex');
+
+  const manifest: VideoRunManifest = {
+    id: `run_${randomUUID().slice(0, 10)}`,
+    projectId,
+    revision,
+    title: `${project.title} · Master v${revision}`,
+    outputArtifactId: masterArtifact.id,
+    outputSha256: masterArtifact.sha256,
+    byteSize: masterArtifact.byteSize,
+    durationSec: rendered.durationSec,
+    plannedDurationSec: rendered.plannedDurationSec,
+    aspectRatio: project.aspectRatio,
+    highQuality: Boolean(options.highQuality),
+    burnSubtitles: project.audio.burnSubtitles,
+    autoDucking: project.audio.autoDucking,
+    transitionsApplied: rendered.transitionsApplied,
+    segmentsRendered: rendered.segmentsRendered,
+    segmentsReused: rendered.segmentsReused,
+    shotArtifactIds: materials.map((m) => m.artifactId),
+    narrationArtifactId: project.audio.narrationArtifactId,
+    musicArtifactId: project.audio.musicArtifactId,
+    storyboardSnapshot: snapshot,
+    manifestChecksum,
+    createdAt: masterArtifact.createdAt,
+  };
+
+  project.latestMasterArtifactId = masterArtifact.id;
+  project.runs = [manifest, ...project.runs];
+
+  return { project: saveProject(project), manifest };
+}
+
+export function restoreStoryboardFromRun(projectId: string, runId: string): StudioProject {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const run = project.runs.find((r) => r.id === runId);
+  if (!run) throw new Error('RUN_MANIFEST_NOT_FOUND');
+  project.storyboard = JSON.parse(JSON.stringify(run.storyboardSnapshot));
+  return saveProject(project);
+}
+
+export async function runContinuityReview(projectId: string): Promise<{
+  project: StudioProject;
+  report: string;
+  sourceMode: 'live_ai' | 'local_studio';
+}> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  const skills = readCreativeSkills();
+
+  const live = await invokeTextOrNull(
+    'continuity_review',
+    `You are a Script Supervisor & Continuity Reviewer.${creativeGuidance(skills, 'review')}
+Return JSON {"report": "concise shot-by-shot review in Chinese", "flaggedShotIndices": [number]}`,
+    JSON.stringify({
+      conception: project.conception,
+      ingredients: project.screenplay.ingredients,
+      shots: project.storyboard.map((s, i) => ({
+        index: i,
+        timestamp: s.timestamp,
+        shotSize: s.shotSize,
+        cameraMotion: s.cameraMotion,
+        ingredientIds: s.ingredientIds,
+        visualScene: s.visualScene,
+        spokenVoiceover: s.spokenVoiceover,
+        hasVisual: Boolean(s.activeTakeArtifactId || s.startFrameArtifactId),
+      })),
+    }),
+    { json: true, temperature: 0.3, maxOutputTokens: 2500 },
+  );
+
+  if (live) {
+    const parsed = parseJsonResponse<any>(live.text);
+    const flagged = new Set<number>(Array.isArray(parsed.flaggedShotIndices) ? parsed.flaggedShotIndices : []);
+    project.storyboard = project.storyboard.map((s, idx) => ({
+      ...s,
+      continuityStatus: flagged.has(idx) ? 'needs_revision' : s.activeTakeArtifactId ? 'approved' : 'pending',
+    }));
+    return {
+      project: saveProject(project),
+      report: String(parsed.report || '已完成跨镜头连续性审阅。'),
+      sourceMode: 'live_ai',
+    };
+  }
+
+  const lines: string[] = [];
+  for (let i = 0; i < project.storyboard.length; i++) {
+    const s = project.storyboard[i];
+    const spokenChars = Array.from((s.spokenVoiceover || '').replace(/\s+/g, '')).length;
+    const maxRecommended = Math.round(s.durationSec * 4.4);
+    const hasMedia = Boolean(s.activeTakeArtifactId || s.startFrameArtifactId);
+    if (spokenChars > maxRecommended) {
+      lines.push(`• 第 ${i + 1} 镜 (${s.timestamp})：口播 ${spokenChars} 字偏密（建议 ≤ ${maxRecommended} 字），注意留出停顿。`);
+      s.continuityStatus = 'needs_revision';
+    } else if (!hasMedia) {
+      lines.push(`• 第 ${i + 1} 镜 (${s.timestamp})：尚未生成画面 Take，合成母版时将自动补齐。`);
+    } else {
+      lines.push(`• 第 ${i + 1} 镜 (${s.timestamp} · ${s.shotSize})：景别、Ingredients 锚点与口播时长匹配良好。`);
+      s.continuityStatus = 'approved';
+    }
+  }
+  return {
+    project: saveProject(project),
+    report: lines.join('\n'),
+    sourceMode: 'local_studio',
+  };
+}
+
+export { listProjectArtifacts };

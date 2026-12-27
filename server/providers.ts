@@ -1,0 +1,549 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { GoogleGenAI } from '@google/genai';
+import {
+  getSelectedProfile,
+  readModelConfiguration,
+  resolveModelKey,
+  resolveModelUrl,
+  trackedModelCall,
+} from './modelService';
+import {
+  buildSrtFromSentences,
+  probeMediaDuration,
+  renderStudioConceptPlatePng,
+  synthesizeProceduralScoreMp3,
+} from './mediaRenderer';
+import { isOpenAiCompatProvider, isVertexProvider, type ModelFeature, type ModelProfile } from '../shared/modelConfig';
+import type { AspectRatio, MusicMoodId } from '../shared/studioTypes';
+
+const execFileAsync = promisify(execFile);
+
+export function hasLiveCredentials(profile: ModelProfile): boolean {
+  const key = resolveModelKey(profile);
+  if (isVertexProvider(profile.provider)) {
+    const project = profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '';
+    return Boolean(project && (key || process.env.GOOGLE_APPLICATION_CREDENTIALS));
+  }
+  if (isOpenAiCompatProvider(profile.provider)) {
+    const url = resolveModelUrl(profile);
+    return Boolean(url && (key || profile.provider === 'openai_image'));
+  }
+  return Boolean(key);
+}
+
+async function callSingleTextProfile(
+  feature: ModelFeature,
+  profile: ModelProfile & { configurationVersion?: number },
+  systemInstruction: string,
+  userPrompt: string,
+  opts: { json?: boolean; temperature?: number; maxOutputTokens?: number },
+): Promise<{ text: string; model: string; provider: string }> {
+  return trackedModelCall(feature, profile, async () => {
+    const key = resolveModelKey(profile);
+    const baseUrl = resolveModelUrl(profile);
+
+    if (isOpenAiCompatProvider(profile.provider)) {
+      if (!baseUrl) throw Object.assign(new Error('OPENAI_BASE_URL_MISSING'), { code: 'OPENAI_BASE_URL_MISSING' });
+      const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/chat/completions');
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (key) headers.Authorization = `Bearer ${key}`;
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal: AbortSignal.timeout(90000),
+        body: JSON.stringify({
+          model: profile.model,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: opts.temperature ?? 0.55,
+          ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
+          ...(opts.maxOutputTokens ? { max_tokens: opts.maxOutputTokens } : {}),
+        }),
+      });
+      if (!resp.ok) throw Object.assign(new Error(`OPENAI_HTTP_${resp.status}`), { status: resp.status });
+      const body = (await resp.json()) as any;
+      const text = body?.choices?.[0]?.message?.content || '';
+      if (!text.trim()) throw Object.assign(new Error('TEXT_EMPTY'), { code: 'TEXT_EMPTY' });
+      return { text, model: profile.model, provider: profile.provider, usage: body.usage };
+    }
+
+    if (isVertexProvider(profile.provider)) {
+      const project = profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '';
+      const location = profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
+      if (!project) throw Object.assign(new Error('VERTEX_PROJECT_MISSING'), { code: 'VERTEX_PROJECT_MISSING' });
+
+      if (key) {
+        // Explicit online Bearer Access Token via Vertex AI REST endpoint
+        const url = `https://${location}-aiplatform.googleapis.com/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(profile.model)}:generateContent`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(90000),
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+            generationConfig: {
+              temperature: opts.temperature ?? 0.55,
+              ...(opts.json ? { responseMimeType: 'application/json' } : {}),
+              ...(opts.maxOutputTokens ? { maxOutputTokens: opts.maxOutputTokens } : {}),
+            },
+          }),
+        });
+        if (!resp.ok) throw Object.assign(new Error(`VERTEX_HTTP_${resp.status}`), { status: resp.status });
+        const body = (await resp.json()) as any;
+        const text = body?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || '';
+        if (!text.trim()) throw Object.assign(new Error('TEXT_EMPTY'), { code: 'TEXT_EMPTY' });
+        return { text, model: profile.model, provider: profile.provider, usageMetadata: body.usageMetadata };
+      }
+
+      const ai = new GoogleGenAI({ vertexai: true, project, location });
+      const res = await ai.models.generateContent({
+        model: profile.model,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+          temperature: opts.temperature ?? 0.55,
+          ...(opts.json ? { responseMimeType: 'application/json' } : {}),
+          ...(opts.maxOutputTokens ? { maxOutputTokens: opts.maxOutputTokens } : {}),
+        },
+      });
+      const text = res.text || '';
+      if (!text.trim()) throw Object.assign(new Error('TEXT_EMPTY'), { code: 'TEXT_EMPTY' });
+      return { text, model: profile.model, provider: profile.provider, usageMetadata: res.usageMetadata };
+    }
+
+    // Google AI Studio
+    if (!key) throw Object.assign(new Error('GEMINI_API_KEY_MISSING'), { code: 'GEMINI_API_KEY_MISSING' });
+    const ai = new GoogleGenAI({
+      apiKey: key,
+      httpOptions: {
+        timeout: 90000,
+        ...(baseUrl ? { baseUrl } : {}),
+      },
+    });
+    const res = await ai.models.generateContent({
+      model: profile.model,
+      contents: userPrompt,
+      config: {
+        systemInstruction,
+        temperature: opts.temperature ?? 0.55,
+        ...(opts.json ? { responseMimeType: 'application/json' } : {}),
+        ...(opts.maxOutputTokens ? { maxOutputTokens: opts.maxOutputTokens } : {}),
+      },
+    });
+    const text = res.text || '';
+    if (!text.trim()) throw Object.assign(new Error('TEXT_EMPTY'), { code: 'TEXT_EMPTY' });
+    return { text, model: profile.model, provider: profile.provider, usageMetadata: res.usageMetadata };
+  });
+}
+
+export async function invokeTextOrNull(
+  feature: ModelFeature,
+  systemInstruction: string,
+  userPrompt: string,
+  opts: { json?: boolean; temperature?: number; maxOutputTokens?: number } = {},
+): Promise<{ text: string; model: string; sourceMode: 'live_ai' } | null> {
+  const { version, configuration } = readModelConfiguration();
+  const primary = configuration.profiles.find((p) => p.id === configuration.bindings[feature]);
+  if (!primary || !primary.enabled) return null;
+
+  const candidates: ModelProfile[] = [primary];
+  if (primary.fallbackId) {
+    const fb = configuration.profiles.find((p) => p.id === primary.fallbackId && p.enabled);
+    if (fb) candidates.push(fb);
+  }
+
+  const runnable = candidates.filter(hasLiveCredentials);
+  if (!runnable.length) return null;
+
+  let lastErr: unknown;
+  for (const candidate of runnable) {
+    try {
+      const out = await callSingleTextProfile(
+        feature,
+        { ...candidate, configurationVersion: version },
+        systemInstruction,
+        userPrompt,
+        opts,
+      );
+      return { text: out.text, model: out.model, sourceMode: 'live_ai' };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('TEXT_GENERATION_FAILED');
+}
+
+export function parseJsonResponse<T = any>(raw: string): T {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned) as T;
+}
+
+export async function invokeImageGeneration(input: {
+  prompt: string;
+  aspectRatio: AspectRatio;
+  referenceImages?: Array<{ bytes: Buffer; mimeType: string }>;
+  fallbackMeta: {
+    kind: 'character' | 'location' | 'prop' | 'style' | 'keyframe';
+    title: string;
+    subtitle: string;
+    paletteHex?: string[];
+    seedIndex?: number;
+  };
+}): Promise<{ bytes: Buffer; mimeType: string; model: string; sourceMode: 'live_ai' | 'local_studio' }> {
+  const profile = getSelectedProfile('ingredient_image');
+
+  if (hasLiveCredentials(profile)) {
+    const key = resolveModelKey(profile);
+    const baseUrl = resolveModelUrl(profile);
+
+    return trackedModelCall('ingredient_image', profile, async () => {
+      if (profile.provider === 'openai_image') {
+        const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/images/generations');
+        const size = input.aspectRatio === '16:9' ? '1280x720' : '720x1280';
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(key ? { Authorization: `Bearer ${key}` } : {}),
+          },
+          signal: AbortSignal.timeout(120000),
+          body: JSON.stringify({
+            model: profile.model,
+            prompt: input.prompt,
+            n: 1,
+            size,
+            response_format: 'b64_json',
+          }),
+        });
+        if (!resp.ok) throw Object.assign(new Error(`IMAGE_HTTP_${resp.status}`), { status: resp.status });
+        const body = (await resp.json()) as any;
+        const b64 = body?.data?.[0]?.b64_json;
+        if (!b64) throw new Error('IMAGE_NO_B64_DATA');
+        return {
+          bytes: Buffer.from(b64, 'base64'),
+          mimeType: 'image/png',
+          model: profile.model,
+          sourceMode: 'live_ai' as const,
+        };
+      }
+
+      const ai = isVertexProvider(profile.provider)
+        ? new GoogleGenAI({
+            vertexai: true,
+            project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
+            location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
+          })
+        : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+
+      if (profile.model.startsWith('imagen-')) {
+        const res = await ai.models.generateImages({
+          model: profile.model,
+          prompt: input.prompt,
+          config: {
+            numberOfImages: 1,
+            aspectRatio: input.aspectRatio,
+            outputMimeType: 'image/png',
+          },
+        });
+        const b64 = res.generatedImages?.[0]?.image?.imageBytes;
+        if (!b64) throw new Error('IMAGEN_NO_IMAGE_BYTES');
+        return {
+          bytes: Buffer.from(b64, 'base64'),
+          mimeType: 'image/png',
+          model: profile.model,
+          sourceMode: 'live_ai' as const,
+        };
+      }
+
+      // Nano Banana / Gemini Multimodal Image Generation (supports reference ingredient conditioning!)
+      const parts: any[] = [];
+      for (const ref of (input.referenceImages || []).slice(0, 3)) {
+        parts.push({
+          inlineData: {
+            data: ref.bytes.toString('base64'),
+            mimeType: ref.mimeType,
+          },
+        });
+      }
+      parts.push({ text: `${input.prompt}\nTarget aspect ratio: ${input.aspectRatio}.` });
+
+      const res = await ai.models.generateContent({
+        model: profile.model,
+        contents: [{ role: 'user', parts }],
+        config: {
+          responseModalities: ['IMAGE', 'TEXT'],
+        },
+      });
+      const imgPart = res.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData?.data)?.inlineData;
+      if (!imgPart?.data) throw new Error('GEMINI_IMAGE_NO_INLINE_DATA');
+      return {
+        bytes: Buffer.from(imgPart.data, 'base64'),
+        mimeType: imgPart.mimeType || 'image/png',
+        model: profile.model,
+        sourceMode: 'live_ai' as const,
+        usageMetadata: res.usageMetadata,
+      };
+    });
+  }
+
+  // Deterministic Local Studio Concept Plate when provider key is not configured yet
+  const bytes = renderStudioConceptPlatePng({
+    aspect: input.aspectRatio,
+    ...input.fallbackMeta,
+  });
+  return {
+    bytes,
+    mimeType: 'image/png',
+    model: 'flowstage-local-plate-v1',
+    sourceMode: 'local_studio',
+  };
+}
+
+export async function invokeVeoVideoOrNull(input: {
+  prompt: string;
+  aspectRatio: AspectRatio;
+  durationSec: number;
+  startFrame?: { bytes: Buffer; mimeType: string };
+  endFrame?: { bytes: Buffer; mimeType: string };
+}): Promise<{ bytes: Buffer; model: string; sourceMode: 'live_ai' } | null> {
+  const profile = getSelectedProfile('shot_video');
+  if (!hasLiveCredentials(profile)) return null;
+
+  const key = resolveModelKey(profile);
+  const baseUrl = resolveModelUrl(profile);
+
+  return trackedModelCall('shot_video', profile, async () => {
+    const ai = isVertexProvider(profile.provider)
+      ? new GoogleGenAI({
+          vertexai: true,
+          project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
+          location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
+        })
+      : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+
+    let operation = await (ai.models as any).generateVideos({
+      model: profile.model,
+      prompt: input.prompt,
+      ...(input.startFrame
+        ? {
+            image: {
+              imageBytes: input.startFrame.bytes.toString('base64'),
+              mimeType: input.startFrame.mimeType,
+            },
+          }
+        : {}),
+      config: {
+        aspectRatio: input.aspectRatio,
+        numberOfVideos: 1,
+        ...(input.endFrame
+          ? {
+              lastFrame: {
+                imageBytes: input.endFrame.bytes.toString('base64'),
+                mimeType: input.endFrame.mimeType,
+              },
+            }
+          : {}),
+      },
+    });
+
+    const deadline = Date.now() + 180000;
+    while (!operation.done && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 4500));
+      operation = await (ai.operations as any).getVideosOperation({ operation });
+    }
+    if (!operation.done) throw new Error('VEO_OPERATION_TIMEOUT');
+
+    const videoObj = operation.response?.generatedVideos?.[0]?.video;
+    if (videoObj?.videoBytes) {
+      return {
+        bytes: Buffer.from(videoObj.videoBytes, 'base64'),
+        model: profile.model,
+        sourceMode: 'live_ai' as const,
+      };
+    }
+    if (videoObj?.uri) {
+      const dlUrl = new URL(videoObj.uri);
+      const headers: Record<string, string> = {};
+      if (!isVertexProvider(profile.provider) && key) headers['x-goog-api-key'] = key;
+      if (isVertexProvider(profile.provider) && key) headers.Authorization = `Bearer ${key}`;
+      const resp = await fetch(dlUrl, { headers, signal: AbortSignal.timeout(60000) });
+      if (!resp.ok) throw new Error(`VEO_DOWNLOAD_HTTP_${resp.status}`);
+      return {
+        bytes: Buffer.from(await resp.arrayBuffer()),
+        model: profile.model,
+        sourceMode: 'live_ai' as const,
+      };
+    }
+    throw new Error('VEO_NO_VIDEO_OUTPUT');
+  });
+}
+
+export async function invokeTtsOrNull(input: {
+  text: string;
+  voiceId: string;
+}): Promise<{ bytes: Buffer; durationSec: number; srt: string; model: string; sourceMode: 'live_ai' } | null> {
+  const profile = getSelectedProfile('voice_narration');
+  if (!hasLiveCredentials(profile)) return null;
+
+  const key = resolveModelKey(profile);
+  const baseUrl = resolveModelUrl(profile);
+
+  return trackedModelCall('voice_narration', profile, async () => {
+    const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-tts-'));
+    try {
+      const mp3File = path.join(work, 'speech.mp3');
+
+      if (profile.provider === 'openai_tts') {
+        const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/audio/speech');
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(key ? { Authorization: `Bearer ${key}` } : {}),
+          },
+          signal: AbortSignal.timeout(90000),
+          body: JSON.stringify({
+            model: profile.model,
+            input: input.text,
+            voice: input.voiceId || 'alloy',
+            response_format: 'mp3',
+          }),
+        });
+        if (!resp.ok) throw Object.assign(new Error(`OPENAI_TTS_HTTP_${resp.status}`), { status: resp.status });
+        await writeFile(mp3File, Buffer.from(await resp.arrayBuffer()));
+      } else if (profile.provider === 'vertex_tts') {
+        const resp = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json',
+            ...(profile.gcpProject ? { 'X-Goog-User-Project': profile.gcpProject } : {}),
+          },
+          signal: AbortSignal.timeout(90000),
+          body: JSON.stringify({
+            input: { text: input.text },
+            voice: {
+              languageCode: profile.model.split('-').slice(0, 2).join('-') || 'cmn-CN',
+              name: profile.model,
+            },
+            audioConfig: { audioEncoding: 'MP3' },
+          }),
+        });
+        if (!resp.ok) throw Object.assign(new Error(`CHIRP_TTS_HTTP_${resp.status}`), { status: resp.status });
+        const body = (await resp.json()) as any;
+        if (!body?.audioContent) throw new Error('CHIRP_NO_AUDIO');
+        await writeFile(mp3File, Buffer.from(body.audioContent, 'base64'));
+      } else {
+        // Gemini 2.5 Flash Preview TTS (24kHz s16le PCM -> MP3 via FFmpeg)
+        const ai = new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+        const voiceName = (input.voiceId || 'Aoede').replace(/^gemini:/i, '').split('-')[0] || 'Aoede';
+        const res = await ai.models.generateContent({
+          model: profile.model,
+          contents: input.text,
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+          },
+        });
+        const inline = res.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData?.data)?.inlineData;
+        if (!inline?.data) throw new Error('GEMINI_TTS_NO_AUDIO');
+        const pcmPath = path.join(work, 'raw.pcm');
+        await writeFile(pcmPath, Buffer.from(inline.data, 'base64'));
+        await execFileAsync(
+          'ffmpeg',
+          ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', pcmPath, '-c:a', 'libmp3lame', '-b:a', '160k', '-y', mp3File],
+          { timeout: 30000 },
+        );
+      }
+
+      const durationSec = await probeMediaDuration(mp3File);
+      const bytes = await readFile(mp3File);
+      const srt = buildSrtFromSentences(input.text, durationSec);
+      return {
+        bytes,
+        durationSec,
+        srt,
+        model: profile.model,
+        sourceMode: 'live_ai' as const,
+      };
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+}
+
+export async function invokeMusicGeneration(input: {
+  prompt: string;
+  mood: MusicMoodId;
+  durationSec: number;
+  preferProcedural?: boolean;
+}): Promise<{ bytes: Buffer; durationSec: number; model: string; sourceMode: 'live_ai' | 'local_studio' }> {
+  const profile = getSelectedProfile('music_score');
+
+  if (!input.preferProcedural && hasLiveCredentials(profile)) {
+    const key = resolveModelKey(profile);
+    if (isVertexProvider(profile.provider) && key) {
+      return trackedModelCall('music_score', profile, async () => {
+        const project = profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '';
+        const location = profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
+        const url = `https://${location}-aiplatform.googleapis.com/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(profile.model)}:predict`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(120000),
+          body: JSON.stringify({
+            instances: [{ prompt: input.prompt }],
+            parameters: { sample_count: 1 },
+          }),
+        });
+        if (!resp.ok) throw Object.assign(new Error(`LYRIA_HTTP_${resp.status}`), { status: resp.status });
+        const body = (await resp.json()) as any;
+        const b64 = body?.predictions?.[0]?.bytesBase64Encoded || body?.predictions?.[0]?.audioContent;
+        if (!b64) throw new Error('LYRIA_NO_AUDIO_BYTES');
+        const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-lyria-'));
+        try {
+          const src = path.join(work, 'lyria.wav');
+          const out = path.join(work, 'lyria.mp3');
+          await writeFile(src, Buffer.from(b64, 'base64'));
+          await execFileAsync(
+            'ffmpeg',
+            ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', src, '-c:a', 'libmp3lame', '-b:a', '192k', '-y', out],
+            { timeout: 30000 },
+          );
+          const durationSec = await probeMediaDuration(out);
+          return {
+            bytes: await readFile(out),
+            durationSec,
+            model: profile.model,
+            sourceMode: 'live_ai' as const,
+          };
+        } finally {
+          await rm(work, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+
+  const bytes = await synthesizeProceduralScoreMp3(input.mood, input.durationSec);
+  return {
+    bytes,
+    durationSec: Math.max(4, Math.round(input.durationSec)),
+    model: `flowstage-procedural-${input.mood}`,
+    sourceMode: 'local_studio',
+  };
+}

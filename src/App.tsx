@@ -1,0 +1,472 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Clapperboard, Cpu, Film, Layers, PenTool, Plus, Sparkles, XCircle } from 'lucide-react';
+import { apiRequest } from './api';
+import type { AspectRatio, BatchJobState, MediaArtifactRecord, StudioProject } from './sharedProxy';
+import { ScreenwriterStage } from './components/ScreenwriterStage';
+import { DirectorStage } from './components/DirectorStage';
+import { ProductionStage } from './components/ProductionStage';
+import { CompositorStage } from './components/CompositorStage';
+import { ModelSettingsPage } from './components/ModelSettingsPage';
+
+type StageId = 'writer' | 'director' | 'production' | 'compositor' | 'models';
+
+export const App: React.FC = () => {
+  const [stage, setStage] = useState<StageId>('writer');
+  const [projects, setProjects] = useState<Array<{ id: string; title: string; aspectRatio: AspectRatio }>>([]);
+  const [project, setProject] = useState<StudioProject | null>(null);
+  const [artifacts, setArtifacts] = useState<MediaArtifactRecord[]>([]);
+  const [batch, setBatch] = useState<BatchJobState | null>(null);
+  const [selectedShotIndex, setSelectedShotIndex] = useState(0);
+  const [continuityReport, setContinuityReport] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState('');
+  const [error, setError] = useState('');
+
+  // New project dialog
+  const [showNewProject, setShowNewProject] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newPremise, setNewPremise] = useState('');
+  const [newAspect, setNewAspect] = useState<AspectRatio>('16:9');
+  const [newDuration, setNewDuration] = useState(24);
+
+  const loadProjectDetail = useCallback(async (id: string) => {
+    const data = await apiRequest(`/api/projects/${encodeURIComponent(id)}`);
+    setProject(data.project);
+    setArtifacts(data.artifacts || []);
+    setBatch(data.batch || null);
+  }, []);
+
+  const bootstrap = useCallback(async () => {
+    try {
+      const list = await apiRequest('/api/projects');
+      setProjects(list.items || []);
+      if (list.items?.[0]?.id) {
+        await loadProjectDetail(list.items[0].id);
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, [loadProjectDetail]);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  // Poll active batch job progress
+  useEffect(() => {
+    if (!project || !batch || batch.status !== 'running') return;
+    const timer = setInterval(() => {
+      void loadProjectDetail(project.id);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [project?.id, batch?.status, loadProjectDetail]);
+
+  const runAction = async (label: string, fn: () => Promise<void>) => {
+    setBusy(true);
+    setError('');
+    try {
+      await fn();
+      if (label) setToast(label);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveProject = async (next: StudioProject) => {
+    setProject(next);
+    try {
+      const res = await apiRequest(`/api/projects/${encodeURIComponent(next.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({ project: next }),
+      });
+      setProject(res.project);
+      setProjects((prev) =>
+        prev.map((p) => (p.id === res.project.id ? { ...p, title: res.project.title, aspectRatio: res.project.aspectRatio } : p)),
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const handleCreateProject = async () => {
+    if (!newTitle.trim()) return;
+    await runAction(`已新建影片项目「${newTitle.trim()}」`, async () => {
+      const created = await apiRequest<StudioProject>('/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: newTitle.trim(),
+          premise: newPremise.trim() || undefined,
+          aspectRatio: newAspect,
+          targetDurationSec: newDuration,
+        }),
+      });
+      const list = await apiRequest('/api/projects');
+      setProjects(list.items || []);
+      await loadProjectDetail(created.id);
+      setShowNewProject(false);
+      setNewTitle('');
+      setNewPremise('');
+      setStage('writer');
+    });
+  };
+
+  return (
+    <div className="studio-shell">
+      <header className="studio-topbar">
+        <div className="brand-cluster">
+          <div className="brand-mark" aria-hidden="true">
+            FS
+          </div>
+          <div>
+            <h1 className="brand-title">FlowStage</h1>
+            <p className="brand-subtitle">AI-Native Filmmaking &amp; Google Flow Orchestration Studio</p>
+          </div>
+
+          {projects.length > 0 && (
+            <div className="project-switcher">
+              <select
+                id="select-active-project"
+                aria-label="切换当前影片项目"
+                className="select"
+                style={{ width: 220, padding: '6px 10px', fontSize: 13 }}
+                value={project?.id || ''}
+                onChange={(e) => void loadProjectDetail(e.target.value)}
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title} ({p.aspectRatio})
+                  </option>
+                ))}
+              </select>
+              <button
+                id="btn-new-project"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowNewProject(true)}
+              >
+                <Plus size={13} />
+                新建影片
+              </button>
+            </div>
+          )}
+        </div>
+
+        <nav className="stage-nav" role="tablist" aria-label="制片工作流阶段导航">
+          <button
+            id="nav-stage-writer"
+            role="tab"
+            aria-selected={stage === 'writer'}
+            className="stage-tab"
+            onClick={() => setStage('writer')}
+          >
+            <span className="stage-step-num">01</span>
+            <PenTool size={14} />
+            编剧台
+          </button>
+          <button
+            id="nav-stage-director"
+            role="tab"
+            aria-selected={stage === 'director'}
+            className="stage-tab"
+            onClick={() => setStage('director')}
+          >
+            <span className="stage-step-num">02</span>
+            <Clapperboard size={14} />
+            导演台
+          </button>
+          <button
+            id="nav-stage-production"
+            role="tab"
+            aria-selected={stage === 'production'}
+            className="stage-tab"
+            onClick={() => setStage('production')}
+          >
+            <span className="stage-step-num">03</span>
+            <Layers size={14} />
+            制作工坊
+          </button>
+          <button
+            id="nav-stage-compositor"
+            role="tab"
+            aria-selected={stage === 'compositor'}
+            className="stage-tab"
+            onClick={() => setStage('compositor')}
+          >
+            <span className="stage-step-num">04</span>
+            <Film size={14} />
+            合成精剪
+          </button>
+          <button
+            id="nav-stage-models"
+            role="tab"
+            aria-selected={stage === 'models'}
+            className="stage-tab"
+            onClick={() => setStage('models')}
+          >
+            <Cpu size={14} color="var(--accent-amber)" />
+            大模型与 Skill 设置
+          </button>
+        </nav>
+      </header>
+
+      <main className="studio-main stack-md">
+        {toast && stage !== 'models' && (
+          <div role="status" className="banner banner-ok">
+            <Sparkles size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{toast}</span>
+          </div>
+        )}
+        {error && stage !== 'models' && (
+          <div role="alert" className="banner banner-error">
+            <XCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {stage === 'models' ? (
+          <ModelSettingsPage />
+        ) : project ? (
+          <>
+            {stage === 'writer' && (
+              <ScreenwriterStage
+                project={project}
+                busy={busy}
+                onSaveProject={handleSaveProject}
+                onRunScreenwriter={() =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/screenwriter`, { method: 'POST' });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(
+                      `已完成三幕剧本与 ${res.project.screenplay.ingredients.length} 项 Flow Ingredients 设定（引擎：${res.model}）。`,
+                    );
+                  })
+                }
+                onGenerateIngredientImage={(ingId) =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/ingredients/${ingId}/image`, {
+                      method: 'POST',
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(`已生成 Ingredient 参考定妆图（引擎：${res.model}）。`);
+                  })
+                }
+                onNextStage={() => setStage('director')}
+              />
+            )}
+
+            {stage === 'director' && (
+              <DirectorStage
+                project={project}
+                busy={busy}
+                onSaveProject={handleSaveProject}
+                onRunConception={() =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/director/conception`, { method: 'POST' });
+                    setProject(res.project);
+                    setToast(`已生成整片导演视听总构思与剧本审阅（引擎：${res.model}）。`);
+                  })
+                }
+                onRunStoryboard={() =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/director/storyboard`, { method: 'POST' });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(`已按导演方案拆解为 ${res.project.storyboard.length} 个连续分镜（引擎：${res.model}）。`);
+                  })
+                }
+                onSelectShotInProduction={(idx) => {
+                  setSelectedShotIndex(idx);
+                  setStage('production');
+                }}
+                onNextStage={() => setStage('production')}
+              />
+            )}
+
+            {stage === 'production' && (
+              <ProductionStage
+                project={project}
+                selectedShotIndex={selectedShotIndex}
+                onSelectShotIndex={setSelectedShotIndex}
+                batch={batch}
+                busy={busy}
+                continuityReport={continuityReport}
+                onSaveProject={handleSaveProject}
+                onGenerateKeyframe={(idx, slot) =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/shots/${idx}/keyframe`, {
+                      method: 'POST',
+                      body: JSON.stringify({ slot }),
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(`第 ${idx + 1} 镜${slot === 'start' ? '首帧' : '尾帧'}已生成（引擎：${res.model}）。`);
+                  })
+                }
+                onGenerateTake={(idx) =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/shots/${idx}/take`, { method: 'POST' });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(`第 ${idx + 1} 镜动态视频 Take 已渲染归档（引擎：${res.take.model}）。`);
+                  })
+                }
+                onUploadShotMedia={(idx, payload) =>
+                  runAction('外部素材已导入并绑定至当前分镜。', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/shots/${idx}/upload`, {
+                      method: 'POST',
+                      body: JSON.stringify(payload),
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                  })
+                }
+                onStartBatch={(onlyMissing) =>
+                  runAction('已启动后台批量镜头制片队列，每个镜头完成后自动保存检查点。', async () => {
+                    const indices = onlyMissing
+                      ? project.storyboard
+                          .map((s, i) => (!s.activeTakeArtifactId && !s.startFrameArtifactId ? i : -1))
+                          .filter((i) => i >= 0)
+                      : undefined;
+                    const job = await apiRequest<BatchJobState>(`/api/projects/${project.id}/batch`, {
+                      method: 'POST',
+                      body: JSON.stringify({ shotIndices: indices }),
+                    });
+                    setBatch(job);
+                  })
+                }
+                onRunContinuityReview={() =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/continuity-review`, { method: 'POST' });
+                    setProject(res.project);
+                    setContinuityReport(res.report);
+                  })
+                }
+                onGenerateNarration={(autoFit) =>
+                  runAction('已生成整片连续配音音轨与 SRT 字幕。', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/audio/narration`, {
+                      method: 'POST',
+                      body: JSON.stringify({ autoFitTimeline: autoFit }),
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                  })
+                }
+                onGenerateScore={() =>
+                  runAction('已生成并归档原创电影配乐。', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/audio/score`, { method: 'POST' });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                  })
+                }
+                onNextStage={() => setStage('compositor')}
+              />
+            )}
+
+            {stage === 'compositor' && (
+              <CompositorStage
+                project={project}
+                artifacts={artifacts}
+                busy={busy}
+                onSaveProject={handleSaveProject}
+                onComposeMaster={(hq) =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/compose`, {
+                      method: 'POST',
+                      body: JSON.stringify({ highQuality: hq, autoPrepareMissing: true }),
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(
+                      `成片母版 v${res.manifest.revision} 合成完毕（时长 ${res.manifest.durationSec}s，复用缓存 ${res.manifest.segmentsReused} 段，新渲染 ${res.manifest.segmentsRendered} 段）。`,
+                    );
+                  })
+                }
+                onRestoreRun={(runId) =>
+                  runAction('已将该历史母版快照回载至当前分镜工作区。', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/runs/${runId}/restore`, {
+                      method: 'POST',
+                    });
+                    setProject(res.project);
+                  })
+                }
+                onJumpToShot={(idx) => {
+                  setSelectedShotIndex(idx);
+                  setStage('production');
+                }}
+              />
+            )}
+          </>
+        ) : (
+          <div className="panel">正在初始化 FlowStage 制片工作室…</div>
+        )}
+      </main>
+
+      {/* NEW FILM PROJECT MODAL */}
+      {showNewProject && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="新建影片项目">
+          <div className="modal-card stack-md">
+            <h3 className="section-title">新建 AI 电影制片项目</h3>
+            <label className="field-label">
+              影片名称
+              <input
+                id="input-new-project-title"
+                className="input"
+                placeholder="例如：山谷回响 · Echoes of Light"
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+              />
+            </label>
+            <div className="grid-2">
+              <label className="field-label">
+                画幅构图
+                <select className="select" value={newAspect} onChange={(e) => setNewAspect(e.target.value as AspectRatio)}>
+                  <option value="16:9">16:9 横屏宽银幕</option>
+                  <option value="9:16">9:16 竖屏短片</option>
+                </select>
+              </label>
+              <label className="field-label">
+                目标总长 (秒)
+                <input
+                  className="input mono"
+                  type="number"
+                  min={12}
+                  max={180}
+                  value={newDuration}
+                  onChange={(e) => setNewDuration(Number(e.target.value) || 24)}
+                />
+              </label>
+            </div>
+            <label className="field-label">
+              故事创意或文章原稿
+              <textarea
+                className="textarea"
+                rows={4}
+                placeholder="描述影片想表达的故事、意象、角色或核心主题..."
+                value={newPremise}
+                onChange={(e) => setNewPremise(e.target.value)}
+              />
+            </label>
+            <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-ghost" onClick={() => setShowNewProject(false)}>
+                取消
+              </button>
+              <button
+                id="btn-confirm-new-project"
+                type="button"
+                className="btn btn-primary"
+                disabled={!newTitle.trim() || busy}
+                onClick={() => void handleCreateProject()}
+              >
+                创建并进入编剧台
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,860 @@
+import { execFile, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Resvg } from '@resvg/resvg-js';
+import { SEGMENT_CACHE_DIR } from './db';
+import {
+  programDimensions,
+  renderProgramFrameToSvg,
+  type AnimationProgram,
+} from '../shared/animationProgram';
+import type {
+  AspectRatio,
+  CameraMotionId,
+  MusicMoodId,
+  ShotTransition,
+  StoryboardShot,
+} from '../shared/studioTypes';
+
+const execFileAsync = promisify(execFile);
+
+const FONT_CANDIDATES = [
+  '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+  '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
+  '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+];
+const AVAILABLE_FONTS = FONT_CANDIDATES.filter((p) => existsSync(p));
+
+export function dimensionsForAspect(aspect: AspectRatio): { width: number; height: number } {
+  return aspect === '16:9' ? { width: 1440, height: 810 } : { width: 720, height: 1280 };
+}
+
+export function renderSvgToPngBuffer(svg: string, width?: number): Buffer {
+  const resvg = new Resvg(svg, {
+    ...(width ? { fitTo: { mode: 'width', value: width } } : {}),
+    font: {
+      fontFiles: AVAILABLE_FONTS,
+      loadSystemFonts: AVAILABLE_FONTS.length === 0,
+      defaultFontFamily: 'Noto Sans CJK SC',
+    },
+  });
+  return resvg.render().asPng();
+}
+
+const escapeXml = (s: string) =>
+  s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+
+function wrapTextLines(text: string, maxCharsPerLine: number, maxLines = 3): string[] {
+  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const chars = Array.from(clean);
+  const lines: string[] = [];
+  for (let i = 0; i < chars.length && lines.length < maxLines; i += maxCharsPerLine) {
+    let slice = chars.slice(i, i + maxCharsPerLine).join('');
+    if (lines.length === maxLines - 1 && i + maxCharsPerLine < chars.length) {
+      slice = slice.slice(0, Math.max(1, slice.length - 1)) + '…';
+    }
+    lines.push(slice);
+  }
+  return lines;
+}
+
+/**
+ * Generates an atmospheric cinematic concept keyframe / Flow Ingredient plate via deterministic SVG + Resvg PNG.
+ * Used when no live image provider key is configured yet so every stage produces tangible visual frames.
+ */
+export function renderStudioConceptPlatePng(opts: {
+  aspect: AspectRatio;
+  kind: 'character' | 'location' | 'prop' | 'style' | 'keyframe';
+  title: string;
+  subtitle: string;
+  paletteHex?: string[];
+  seedIndex?: number;
+}): Buffer {
+  const { width, height } = dimensionsForAspect(opts.aspect);
+  const swatches =
+    opts.paletteHex && opts.paletteHex.length >= 3
+      ? opts.paletteHex
+      : ['#0d131a', '#d98a3c', '#58b79c', '#f3ead8'];
+  const bg = swatches[0] || '#0d131a';
+  const primary = swatches[1] || '#d98a3c';
+  const secondary = swatches[2] || '#58b79c';
+  const light = swatches[3] || '#f3ead8';
+  const seed = (opts.seedIndex ?? 1) + 1;
+  const cx = Math.round(width * (0.42 + ((seed * 13) % 18) / 100));
+  const cy = Math.round(height * 0.44);
+  const horizonY = Math.round(height * 0.66);
+
+  const lines = wrapTextLines(opts.subtitle, opts.aspect === '16:9' ? 36 : 20, 2);
+
+  let focalArt = '';
+  if (opts.kind === 'character') {
+    // Cinematic rim-lit portrait silhouette & key light halo
+    focalArt = `
+      <circle cx="${cx}" cy="${cy - 36}" r="${Math.round(Math.min(width, height) * 0.24)}" fill="url(#rimGlow)" opacity="0.85"/>
+      <path d="M ${cx - 115} ${horizonY + 80} C ${cx - 105} ${cy + 35}, ${cx + 105} ${cy + 35}, ${cx + 115} ${horizonY + 80} Z" fill="#141b24" stroke="${primary}" stroke-width="2.5" stroke-opacity="0.72"/>
+      <circle cx="${cx}" cy="${cy - 22}" r="54" fill="#18212c" stroke="${primary}" stroke-width="2.5" stroke-opacity="0.85"/>
+      <path d="M ${cx - 38} ${cy - 34} Q ${cx} ${cy - 78} ${cx + 42} ${cy - 26}" fill="none" stroke="${light}" stroke-width="2" stroke-opacity="0.45"/>
+    `;
+  } else if (opts.kind === 'prop') {
+    focalArt = `
+      <circle cx="${cx}" cy="${cy}" r="145" fill="url(#rimGlow)" opacity="0.75"/>
+      <rect x="${cx - 56}" y="${cy - 75}" width="112" height="154" rx="22" fill="#17222d" stroke="${primary}" stroke-width="2.5"/>
+      <rect x="${cx - 24}" y="${cy - 108}" width="48" height="33" rx="8" fill="${primary}" fill-opacity="0.7"/>
+      <circle cx="${cx}" cy="${cy}" r="30" fill="${secondary}" fill-opacity="0.35" stroke="${light}" stroke-opacity="0.6" stroke-width="1.6"/>
+    `;
+  } else {
+    // Architectural cinematic room / window / rain & depth planes
+    const winW = Math.round(width * 0.44);
+    const winH = Math.round(height * 0.44);
+    const winX = Math.round((width - winW) / 2);
+    const winY = Math.round(height * 0.16);
+    const rainLines = Array.from({ length: 18 }, (_, i) => {
+      const rx = winX + 24 + ((i * 97 + seed * 41) % Math.max(40, winW - 48));
+      const ry = winY + 18 + ((i * 63 + seed * 29) % Math.max(40, winH - 70));
+      return `<line x1="${rx}" y1="${ry}" x2="${rx - 10}" y2="${ry + 42}" stroke="${light}" stroke-opacity="0.22" stroke-width="1.4" stroke-linecap="round"/>`;
+    }).join('');
+    focalArt = `
+      <rect x="${winX}" y="${winY}" width="${winW}" height="${winH}" rx="12" fill="url(#windowSky)" stroke="${primary}" stroke-opacity="0.45" stroke-width="2"/>
+      <line x1="${winX + winW / 2}" y1="${winY}" x2="${winX + winW / 2}" y2="${winY + winH}" stroke="${bg}" stroke-width="8"/>
+      <line x1="${winX}" y1="${winY + winH * 0.54}" x2="${winX + winW}" y2="${winY + winH * 0.54}" stroke="${bg}" stroke-width="8"/>
+      ${rainLines}
+      <ellipse cx="${cx}" cy="${horizonY + 18}" rx="${Math.round(width * 0.34)}" ry="38" fill="${primary}" fill-opacity="0.16"/>
+      <circle cx="${winX + winW - 64}" cy="${horizonY - 26}" r="18" fill="${primary}" fill-opacity="0.88"/>
+      <circle cx="${winX + winW - 64}" cy="${horizonY - 26}" r="48" fill="${primary}" fill-opacity="0.2"/>
+    `;
+  }
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <defs>
+      <linearGradient id="stageBg" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="${bg}"/>
+        <stop offset="60%" stop-color="#131c26"/>
+        <stop offset="100%" stop-color="#090d12"/>
+      </linearGradient>
+      <linearGradient id="windowSky" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#1a2a3a"/>
+        <stop offset="100%" stop-color="#27394a"/>
+      </linearGradient>
+      <radialGradient id="rimGlow" cx="50%" cy="45%" r="55%">
+        <stop offset="0%" stop-color="${primary}" stop-opacity="0.48"/>
+        <stop offset="55%" stop-color="${secondary}" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="${bg}" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <rect width="${width}" height="${height}" fill="url(#stageBg)"/>
+    <circle cx="${Math.round(width * 0.78)}" cy="${Math.round(height * 0.22)}" r="${Math.round(width * 0.32)}" fill="url(#rimGlow)"/>
+    <line x1="0" y1="${horizonY}" x2="${width}" y2="${horizonY}" stroke="${light}" stroke-opacity="0.1" stroke-width="1.5"/>
+    ${focalArt}
+    <rect x="48" y="${height - 178}" width="${width - 96}" height="126" rx="16" fill="#0b0f15" fill-opacity="0.72" stroke="${primary}" stroke-opacity="0.28" stroke-width="1.2"/>
+    <text x="76" y="${height - 134}" fill="${primary}" font-family="Noto Sans CJK SC, sans-serif" font-size="20" font-weight="700" letter-spacing="2">${escapeXml(opts.title.slice(0, 36))}</text>
+    ${lines
+      .map(
+        (line, idx) =>
+          `<text x="76" y="${height - 96 + idx * 30}" fill="${light}" fill-opacity="0.86" font-family="Noto Sans CJK SC, sans-serif" font-size="21">${escapeXml(line)}</text>`,
+      )
+      .join('')}
+  </svg>`;
+
+  return renderSvgToPngBuffer(svg, width);
+}
+
+export async function probeMediaDuration(filePath: string): Promise<number> {
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nokey=1:noprint_wrappers=1', filePath],
+    { timeout: 20000, maxBuffer: 4096 },
+  );
+  const val = Number(stdout.trim());
+  if (!Number.isFinite(val) || val <= 0) throw new Error('MEDIA_DURATION_INVALID');
+  return Math.round(val * 100) / 100;
+}
+
+export async function renderAnimationProgramToMp4(
+  program: AnimationProgram,
+  durationSec: number,
+  fps = 24,
+): Promise<Buffer> {
+  const totalFrames = Math.max(24, Math.min(24 * 30, Math.round(durationSec * fps)));
+  const dims = programDimensions(program);
+  const workDir = await mkdtemp(path.join(os.tmpdir(), 'flowstage-svg-anim-'));
+  const outPath = path.join(workDir, 'motion.mp4');
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const ff = spawn('ffmpeg', [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'png',
+        '-framerate',
+        String(fps),
+        '-i',
+        '-',
+        '-an',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '21',
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        '-y',
+        outPath,
+      ]);
+
+      let stderr = '';
+      ff.stderr.on('data', (d) => {
+        stderr += d.toString();
+      });
+      ff.on('error', reject);
+      ff.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`FFMPEG_SVG_PIPE_FAILED:${code}:${stderr.slice(0, 300)}`));
+      });
+
+      (async () => {
+        try {
+          for (let frame = 0; frame < totalFrames; frame++) {
+            const svg = renderProgramFrameToSvg(program, durationSec, frame, fps);
+            const png = renderSvgToPngBuffer(svg, dims.width);
+            const canContinue = ff.stdin.write(png);
+            if (!canContinue) {
+              await new Promise<void>((r) => ff.stdin.once('drain', r));
+            }
+          }
+          ff.stdin.end();
+        } catch (err) {
+          ff.kill('SIGKILL');
+          reject(err);
+        }
+      })();
+    });
+
+    return await readFile(outPath);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}
+
+export function buildImageCameraFilter(
+  motion: CameraMotionId,
+  durationSec: number,
+  dimensions: { width: number; height: number },
+): string {
+  const { width, height } = dimensions;
+  const frames = Math.max(2, Math.round(durationSec * 24) - 1);
+  const p = `min(on/${frames},1)`;
+  const base = `scale=${width * 2}:${height * 2}:force_original_aspect_ratio=decrease,pad=${width * 2}:${height * 2}:(ow-iw)/2:(oh-ih)/2:color=black`;
+
+  if (motion === 'static') {
+    return `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
+  }
+
+  let z = `1+0.09*${p}`;
+  let x = '(iw-iw/zoom)/2';
+  let y = '(ih-ih/zoom)/2';
+
+  switch (motion) {
+    case 'dolly-out':
+      z = `1.10-0.09*${p}`;
+      break;
+    case 'pan-left':
+      z = '1.10';
+      x = `(iw-iw/zoom)*(1-${p})`;
+      break;
+    case 'pan-right':
+    case 'tracking':
+      z = '1.10';
+      x = `(iw-iw/zoom)*${p}`;
+      break;
+    case 'crane-up':
+      z = `1.08+0.04*${p}`;
+      y = `(ih-ih/zoom)*(1-${p})`;
+      break;
+    case 'orbit':
+      z = `1.06+0.06*${p}`;
+      x = `(iw-iw/zoom)*(0.5+0.35*sin(${p}*3.14159))`;
+      break;
+    case 'handheld':
+      z = `1.06+0.02*sin(on/8)`;
+      x = `(iw-iw/zoom)*(0.5+0.12*sin(on/11))`;
+      y = `(ih-ih/zoom)*(0.5+0.10*cos(on/9))`;
+      break;
+    case 'dolly-in':
+    default:
+      z = `1+0.10*${p}`;
+      break;
+  }
+
+  return `${base},zoompan=z='${z}':x='${x}':y='${y}':d=1:s=${width}x${height}:fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
+}
+
+export async function renderStillKeyframeToMp4(input: {
+  imageBytes: Buffer;
+  mimeType: string;
+  cameraMotion: CameraMotionId;
+  durationSec: number;
+  aspectRatio: AspectRatio;
+}): Promise<Buffer> {
+  const dims = dimensionsForAspect(input.aspectRatio);
+  const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-keyframe-'));
+  try {
+    const ext = input.mimeType === 'image/jpeg' ? 'jpg' : 'png';
+    const src = path.join(work, `still.${ext}`);
+    const out = path.join(work, 'shot.mp4');
+    await writeFile(src, input.imageBytes);
+    const vf = buildImageCameraFilter(input.cameraMotion, input.durationSec, dims);
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-loop',
+        '1',
+        '-framerate',
+        '24',
+        '-i',
+        src,
+        '-vf',
+        vf,
+        '-an',
+        '-r',
+        '24',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '21',
+        '-pix_fmt',
+        'yuv420p',
+        '-t',
+        String(input.durationSec),
+        '-movflags',
+        '+faststart',
+        '-y',
+        out,
+      ],
+      { timeout: 120000, maxBuffer: 8192 },
+    );
+    return await readFile(out);
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Synthesizes an original deterministic stereo musical score in 4 distinct cinematic moods.
+ * Evolved from Scentora's server/cinematicScore.ts & originalAmbientWav.
+ */
+export async function synthesizeProceduralScoreMp3(mood: MusicMoodId, durationSec: number): Promise<Buffer> {
+  const safeSec = Math.max(4, Math.min(240, Math.round(durationSec)));
+  const rate = 22050;
+  const totalSamples = Math.ceil(safeSec * rate);
+  const wav = Buffer.alloc(44 + totalSamples * 2);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + totalSamples * 2, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(totalSamples * 2, 40);
+
+  const midi = (m: number) => 440 * 2 ** ((m - 69) / 12);
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / rate;
+    const fade = Math.min(1, t / 1.5, (safeSec - t) / 2.0);
+    let sample = 0;
+
+    if (mood === 'ambient432') {
+      sample =
+        Math.sin(2 * Math.PI * 216 * t) * 0.42 +
+        Math.sin(2 * Math.PI * 269.7 * t) * 0.24 +
+        Math.sin(2 * Math.PI * 323.6 * t) * 0.18 +
+        Math.sin(2 * Math.PI * 432 * t) * (0.14 + 0.04 * Math.sin(t * 0.4));
+    } else if (mood === 'nocturne') {
+      const chords = [
+        [48, 55, 60, 63],
+        [44, 51, 56, 60],
+        [46, 53, 58, 62],
+        [43, 50, 55, 59],
+      ];
+      const arp = [72, 75, 79, 77, 75, 72, 70, 67];
+      const bar = Math.floor(t / 4);
+      const chord = chords[bar % 4];
+      for (const note of chord) {
+        const hz = midi(note);
+        sample += 0.055 * (Math.sin(2 * Math.PI * hz * t) + 0.25 * Math.sin(2 * Math.PI * hz * 2 * t));
+      }
+      const step = t % 0.75;
+      const mHz = midi(arp[(Math.floor(t / 0.75) + bar) % arp.length]);
+      sample += 0.14 * Math.exp(-step * 3.2) * (Math.sin(2 * Math.PI * mHz * step) + 0.3 * Math.sin(4 * Math.PI * mHz * step));
+    } else if (mood === 'pulse') {
+      const bassNotes = [38, 38, 41, 43];
+      const bar = Math.floor(t / 2);
+      const hz = midi(bassNotes[bar % 4]);
+      const beat = t % 0.5;
+      const sub = Math.sin(2 * Math.PI * hz * t) * 0.26;
+      const kick = 0.22 * Math.exp(-beat * 14) * Math.sin(2 * Math.PI * (52 * beat + 4 * (1 - Math.exp(-beat * 14))));
+      const pad = 0.07 * Math.sin(2 * Math.PI * midi(62) * t) + 0.06 * Math.sin(2 * Math.PI * midi(69) * t);
+      sample = sub + kick + pad;
+    } else {
+      // Cinematic strings & warm piano pulse (120 BPM)
+      const chords = [
+        [45, 52, 57, 60],
+        [41, 48, 53, 57],
+        [48, 55, 60, 64],
+        [43, 50, 55, 59],
+      ];
+      const melody = [69, 72, 76, 74, 72, 69, 67, 64];
+      const chapter = Math.floor(t / 6);
+      const chord = chords[chapter % 4];
+      for (const note of chord) {
+        const hz = midi(note);
+        sample += 0.048 * (Math.sin(2 * Math.PI * hz * t) + 0.22 * Math.sin(2 * Math.PI * hz * 2.002 * t));
+      }
+      const nt = t % 1;
+      const mt = midi(melody[(Math.floor(t) + chapter) % 8]);
+      sample += 0.11 * Math.exp(-nt * 3.8) * (Math.sin(2 * Math.PI * mt * nt) + 0.32 * Math.sin(2 * Math.PI * mt * 2.01 * nt));
+      const bar = t % 2;
+      sample += 0.09 * Math.exp(-bar * 10) * Math.sin(2 * Math.PI * (48 * bar + 5 * (1 - Math.exp(-bar * 10))));
+    }
+
+    const clamped = Math.round(Math.tanh(sample * 1.8) * 0.72 * Math.max(0, fade) * 32767);
+    wav.writeInt16LE(Math.max(-32767, Math.min(32767, clamped)), 44 + i * 2);
+  }
+
+  const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-score-'));
+  try {
+    const wavPath = path.join(work, 'score.wav');
+    const mp3Path = path.join(work, 'score.mp3');
+    await writeFile(wavPath, wav);
+    await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', wavPath, '-ac', '2', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '160k', '-y', mp3Path],
+      { timeout: 30000 },
+    );
+    return await readFile(mp3Path);
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
+export function buildSrtFromSentences(script: string, totalSeconds: number): string {
+  const sentences =
+    script
+      .match(/[^。！？.!?\n]+[。！？.!?]?/gu)
+      ?.map((s) => s.trim())
+      .filter(Boolean) || [script.trim() || '…'];
+  const totalWeight = Math.max(1, sentences.reduce((sum, s) => sum + Array.from(s).length, 0));
+  let cursor = 0;
+  const stamp = (sec: number) => {
+    const ms = Math.max(0, Math.round(sec * 1000));
+    const h = String(Math.floor(ms / 3_600_000)).padStart(2, '0');
+    const m = String(Math.floor((ms % 3_600_000) / 60_000)).padStart(2, '0');
+    const s = String(Math.floor((ms % 60_000) / 1000)).padStart(2, '0');
+    const rem = String(ms % 1000).padStart(3, '0');
+    return `${h}:${m}:${s},${rem}`;
+  };
+
+  return sentences
+    .map((line, i) => {
+      const start = cursor;
+      cursor = i === sentences.length - 1 ? totalSeconds : cursor + (totalSeconds * Array.from(line).length) / totalWeight;
+      return `${i + 1}\n${stamp(start)} --> ${stamp(Math.max(start + 0.4, cursor))}\n${line}\n`;
+    })
+    .join('\n');
+}
+
+export function buildSrtFromStoryboardShots(shots: StoryboardShot[]): string {
+  const stamp = (sec: number) => {
+    const ms = Math.max(0, Math.round(sec * 1000));
+    const h = String(Math.floor(ms / 3_600_000)).padStart(2, '0');
+    const m = String(Math.floor((ms % 3_600_000) / 60_000)).padStart(2, '0');
+    const s = String(Math.floor((ms % 60_000) / 1000)).padStart(2, '0');
+    const rem = String(ms % 1000).padStart(3, '0');
+    return `${h}:${m}:${s},${rem}`;
+  };
+  let pos = 0;
+  const blocks: string[] = [];
+  let idx = 1;
+  for (const shot of shots) {
+    const line = (shot.spokenVoiceover || shot.onScreenText || '').trim();
+    const end = pos + shot.durationSec;
+    if (line) {
+      blocks.push(`${idx++}\n${stamp(pos + 0.15)} --> ${stamp(Math.max(pos + 0.5, end - 0.15))}\n${line}\n`);
+    }
+    pos = end;
+  }
+  return blocks.join('\n');
+}
+
+/**
+ * Generates a subtle warm studio timing-guide narration track when external TTS API key is not configured yet,
+ * so multi-track mixing, ducking, and SRT timing alignment can still be previewed and exported cleanly.
+ */
+export async function synthesizeGuideNarrationMp3(shots: StoryboardShot[]): Promise<{
+  bytes: Buffer;
+  durationSec: number;
+  srt: string;
+}> {
+  const totalSec = Math.max(3, shots.reduce((acc, s) => acc + s.durationSec, 0));
+  const rate = 22050;
+  const samples = Math.ceil(totalSec * rate);
+  const wav = Buffer.alloc(44 + samples * 2);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + samples * 2, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(samples * 2, 40);
+
+  // Soft cue chime at the start of each spoken shot + quiet breath room
+  let cursor = 0;
+  const cues = shots.map((s) => {
+    const start = cursor;
+    cursor += s.durationSec;
+    return { start, end: cursor, hasSpeech: Boolean(s.spokenVoiceover?.trim()) };
+  });
+
+  for (let i = 0; i < samples; i++) {
+    const t = i / rate;
+    let val = 0;
+    for (const cue of cues) {
+      if (cue.hasSpeech && t >= cue.start && t < cue.start + 0.45) {
+        const dt = t - cue.start;
+        val += 0.14 * Math.exp(-dt * 9) * (Math.sin(2 * Math.PI * 528 * dt) + 0.4 * Math.sin(2 * Math.PI * 792 * dt));
+      }
+    }
+    wav.writeInt16LE(Math.round(Math.max(-1, Math.min(1, val)) * 32767), 44 + i * 2);
+  }
+
+  const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-guide-tts-'));
+  try {
+    const wavPath = path.join(work, 'guide.wav');
+    const mp3Path = path.join(work, 'guide.mp3');
+    await writeFile(wavPath, wav);
+    await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', wavPath, '-ac', '2', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '128k', '-y', mp3Path],
+      { timeout: 30000 },
+    );
+    return {
+      bytes: await readFile(mp3Path),
+      durationSec: totalSec,
+      srt: buildSrtFromStoryboardShots(shots),
+    };
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
+const mapExecutableTransition = (t?: ShotTransition): 'cut' | 'dissolve' | 'fade-black' => {
+  if (t === 'fade-black') return 'fade-black';
+  if (t === 'dissolve' || t === 'j-cut' || t === 'l-cut') return 'dissolve';
+  return 'cut';
+};
+
+/**
+ * Multi-track FFmpeg NLE Master Compositor (extracted & upgraded from Scentora server/videoStoryboardRender.ts):
+ * - SHA-256 content-addressed segment cache
+ * - Per-shot video or image+camera-motion normalization
+ * - xfade transitions (cut / dissolve / dip-to-black)
+ * - Dual-track voiceover + music mixing with optional Auto-Ducking
+ * - Optional CJK SRT subtitle burn-in
+ */
+export async function composeMasterTimelineMp4(input: {
+  shots: StoryboardShot[];
+  materials: Array<{ bytes: Buffer; mimeType: string }>;
+  aspectRatio: AspectRatio;
+  narrationBytes?: Buffer;
+  bgmBytes?: Buffer;
+  srtText?: string;
+  burnSubtitles: boolean;
+  voiceVolume: number;
+  bgmVolume: number;
+  autoDucking: boolean;
+  highQuality: boolean;
+}): Promise<{
+  bytes: Buffer;
+  durationSec: number;
+  plannedDurationSec: number;
+  transitionsApplied: number;
+  segmentsRendered: number;
+  segmentsReused: number;
+}> {
+  if (!input.shots.length || input.shots.length !== input.materials.length) {
+    throw new Error('COMPOSITOR_SHOT_MATERIAL_MISMATCH');
+  }
+  const dims = dimensionsForAspect(input.aspectRatio);
+  const durations = input.shots.map((s) => Math.max(2, Math.min(30, Math.round(s.durationSec || 5))));
+  const plannedTotal = durations.reduce((a, b) => a + b, 0);
+  const transitions = input.shots.slice(0, -1).map((s) => mapExecutableTransition(s.transition));
+  const hasXfade = transitions.some((t) => t !== 'cut');
+
+  await mkdir(SEGMENT_CACHE_DIR, { recursive: true });
+  const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-master-'));
+
+  try {
+    const segments: string[] = [];
+    let segmentsRendered = 0;
+    let segmentsReused = 0;
+
+    for (let i = 0; i < input.shots.length; i++) {
+      const shot = input.shots[i];
+      const mat = input.materials[i];
+      const segDuration = durations[i] + (hasXfade && transitions[i] && transitions[i] !== 'cut' ? 0.5 : 0);
+      const isVideo = mat.mimeType === 'video/mp4' || mat.mimeType === 'video/webm';
+
+      const cacheKey = createHash('sha256')
+        .update('flowstage-seg-v1')
+        .update(mat.mimeType)
+        .update(isVideo ? 'video' : shot.cameraMotion)
+        .update(JSON.stringify({ dims, segDuration, hq: input.highQuality }))
+        .update(mat.bytes)
+        .digest('hex');
+
+      const cacheFile = path.join(SEGMENT_CACHE_DIR, `${cacheKey}.mp4`);
+      const segFile = path.join(work, `seg-${i}.mp4`);
+      const cachedStat = await stat(cacheFile).catch(() => null);
+
+      if (cachedStat && cachedStat.size > 1024) {
+        const d = await probeMediaDuration(cacheFile).catch(() => -1);
+        if (Math.abs(d - segDuration) <= 0.2) {
+          await copyFile(cacheFile, segFile);
+          segmentsReused++;
+          segments.push(segFile);
+          continue;
+        }
+      }
+
+      const ext = isVideo ? 'mp4' : mat.mimeType === 'image/jpeg' ? 'jpg' : 'png';
+      const srcFile = path.join(work, `src-${i}.${ext}`);
+      await writeFile(srcFile, mat.bytes);
+
+      const scalePad = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=black`;
+      let vf: string;
+      if (isVideo) {
+        const srcDur = await probeMediaDuration(srcFile);
+        const factor = (segDuration / Math.max(0.5, srcDur)).toFixed(6);
+        vf = `${scalePad},setpts=${factor}*(PTS-STARTPTS),fps=24,tpad=stop_mode=clone:stop_duration=${segDuration},trim=duration=${segDuration},setpts=PTS-STARTPTS`;
+      } else {
+        vf = buildImageCameraFilter(shot.cameraMotion, segDuration, dims);
+      }
+
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-nostdin',
+          ...(isVideo ? [] : ['-loop', '1', '-framerate', '24']),
+          '-i',
+          srcFile,
+          '-vf',
+          vf,
+          '-an',
+          '-r',
+          '24',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          input.highQuality ? '19' : '27',
+          '-pix_fmt',
+          'yuv420p',
+          '-t',
+          String(segDuration),
+          '-y',
+          segFile,
+        ],
+        { timeout: 180000, maxBuffer: 8192 },
+      );
+
+      const tmpCache = path.join(SEGMENT_CACHE_DIR, `${cacheKey}.${randomUUID()}.tmp`);
+      try {
+        await copyFile(segFile, tmpCache);
+        await rename(tmpCache, cacheFile);
+      } finally {
+        await rm(tmpCache, { force: true });
+      }
+      segmentsRendered++;
+      segments.push(segFile);
+    }
+
+    const visualPath = path.join(work, 'visual.mp4');
+    if (hasXfade && segments.length > 1) {
+      const filters = segments.map((_, idx) => `[${idx}:v]fps=24,settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v${idx}]`);
+      let cur = 'v0';
+      let offset = durations[0];
+      for (let i = 1; i < segments.length; i++) {
+        const next = `x${i}`;
+        const tr = transitions[i - 1];
+        if (tr === 'cut') {
+          filters.push(`[${cur}][v${i}]concat=n=2:v=1:a=0[${next}]`);
+        } else {
+          filters.push(
+            `[${cur}][v${i}]xfade=transition=${tr === 'fade-black' ? 'fadeblack' : 'fade'}:duration=0.5:offset=${offset}[${next}]`,
+          );
+        }
+        cur = next;
+        offset += durations[i];
+      }
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-nostdin',
+          ...segments.flatMap((f) => ['-i', f]),
+          '-filter_complex',
+          filters.join(';'),
+          '-map',
+          `[${cur}]`,
+          '-an',
+          '-r',
+          '24',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          input.highQuality ? '19' : '27',
+          '-pix_fmt',
+          'yuv420p',
+          '-t',
+          String(plannedTotal),
+          '-y',
+          visualPath,
+        ],
+        { timeout: 240000, maxBuffer: 8192 },
+      );
+    } else {
+      const listFile = path.join(work, 'concat.txt');
+      await writeFile(listFile, segments.map((f) => `file '${f}'`).join('\n'));
+      await execFileAsync(
+        'ffmpeg',
+        ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-y', visualPath],
+        { timeout: 120000 },
+      );
+    }
+
+    // Prepare audio inputs
+    let voiceFile: string | null = null;
+    let bgmFile: string | null = null;
+    if (input.narrationBytes?.length) {
+      voiceFile = path.join(work, 'voice.mp3');
+      await writeFile(voiceFile, input.narrationBytes);
+    }
+    if (input.bgmBytes?.length) {
+      bgmFile = path.join(work, 'bgm.mp3');
+      await writeFile(bgmFile, input.bgmBytes);
+    }
+
+    const silenceFile = path.join(work, 'silence.wav');
+    if (!voiceFile && !bgmFile) {
+      await execFileAsync(
+        'ffmpeg',
+        ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', String(plannedTotal), '-y', silenceFile],
+        { timeout: 30000 },
+      );
+    }
+
+    let srtFile: string | null = null;
+    if (input.burnSubtitles && input.srtText?.trim()) {
+      srtFile = path.join(work, 'subs.srt');
+      await writeFile(srtFile, input.srtText.trim() + '\n');
+    }
+
+    const finalPath = path.join(work, 'master.mp4');
+    const args: string[] = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', visualPath];
+    const vVol = Math.max(0, Math.min(2.0, input.voiceVolume ?? 1.0));
+    const bVol = Math.max(0, Math.min(1.0, input.bgmVolume ?? 0.24));
+
+    let audioFilter = '';
+    if (voiceFile && bgmFile) {
+      args.push('-i', voiceFile, '-stream_loop', '-1', '-i', bgmFile);
+      const duckedBgm = input.autoDucking ? bVol * 0.58 : bVol;
+      audioFilter = `[1:a]aresample=44100,volume=${vVol.toFixed(3)},apad[vo];[2:a]aresample=44100,volume=${duckedBgm.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[vo][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`;
+    } else if (voiceFile) {
+      args.push('-i', voiceFile);
+      audioFilter = `[1:a]aresample=44100,volume=${vVol.toFixed(3)},apad[aout]`;
+    } else if (bgmFile) {
+      args.push('-stream_loop', '-1', '-i', bgmFile);
+      audioFilter = `[1:a]aresample=44100,volume=${bVol.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[aout]`;
+    } else {
+      args.push('-i', silenceFile);
+      audioFilter = `[1:a]aresample=44100[aout]`;
+    }
+
+    args.push('-map', '0:v:0', '-filter_complex', audioFilter, '-map', '[aout]');
+    if (srtFile) {
+      const escapedSrt = srtFile.replace(/\\/g, '/').replace(/:/g, '\\:');
+      args.push(
+        '-vf',
+        `subtitles='${escapedSrt}':force_style='FontName=Noto Sans CJK SC,FontSize=18,PrimaryColour=&H00F8FAFC,OutlineColour=&H000D1117,BorderStyle=3,Outline=1.6,Shadow=0,MarginV=28'`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        input.highQuality ? '19' : '27',
+        '-pix_fmt',
+        'yuv420p',
+      );
+    } else {
+      args.push('-c:v', 'copy');
+    }
+
+    args.push('-c:a', 'aac', '-b:a', '160k', '-t', String(plannedTotal), '-movflags', '+faststart', '-y', finalPath);
+    await execFileAsync('ffmpeg', args, { timeout: 300000, maxBuffer: 16384 });
+
+    const actualDuration = await probeMediaDuration(finalPath);
+    const bytes = await readFile(finalPath);
+    if (bytes.length < 1024) throw new Error('MASTER_RENDER_EMPTY');
+
+    return {
+      bytes,
+      durationSec: actualDuration,
+      plannedDurationSec: plannedTotal,
+      transitionsApplied: transitions.filter((t) => t !== 'cut').length,
+      segmentsRendered,
+      segmentsReused,
+    };
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}

@@ -1,0 +1,457 @@
+import express from 'express';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { db, listProjectArtifacts, readMediaBytes, saveMediaArtifact } from './db';
+import {
+  checkProfileConnection,
+  clearProfileCredential,
+  connectionHash,
+  getConfigurationHistory,
+  getModelStatistics,
+  modelCredentialMeta,
+  readCreativeSkills,
+  readModelConfiguration,
+  saveCreativeSkills,
+  saveModelConfiguration,
+  saveProfileCredential,
+  seedEnvCredentials,
+} from './modelService';
+import {
+  buildGoogleFlowScenebuilderPackage,
+  composeProjectMasterVideo,
+  createNewProject,
+  ensureSeedProject,
+  generateIngredientReferenceImage,
+  generateProjectNarration,
+  generateProjectScore,
+  generateShotKeyframe,
+  generateShotVideoTake,
+  getBatchStatus,
+  getProject,
+  listProjects,
+  restoreStoryboardFromRun,
+  runContinuityReview,
+  runDirectorConceptionStage,
+  runDirectorStoryboardStage,
+  runScreenwriterStage,
+  saveProject,
+  startBatchProduction,
+} from './orchestrator';
+import { MCP_SERVER_INFO, MCP_TOOLS, handleMcpJsonRpc } from './mcpServer';
+
+export const app = express();
+app.use(express.json({ limit: '35mb' }));
+
+// Health & capabilities
+app.get('/api/health', (_req, res) => {
+  const { version, configuration } = readModelConfiguration();
+  res.json({
+    ok: true,
+    studio: 'FlowStage',
+    modelConfigVersion: version,
+    profileCount: configuration.profiles.length,
+    mcp: MCP_SERVER_INFO,
+  });
+});
+
+// ============================================================================
+// MODEL CONFIGURATION & ONLINE ENCRYPTED CREDENTIALS ROUTES (Scentora-derived)
+// ============================================================================
+app.get('/api/model-config', (_req, res) => {
+  try {
+    const c = readModelConfiguration();
+    const checks = db.prepare('SELECT * FROM model_connection_checks').all() as any[];
+    const availability = Object.fromEntries(
+      c.configuration.profiles.map((p) => {
+        const meta = modelCredentialMeta(p);
+        const hash = connectionHash(p, meta.credentialDigest);
+        const checkRow = checks.find((x) => x.profile_id === p.id && x.profile_hash === hash);
+        return [
+          p.id,
+          {
+            ...meta,
+            check: checkRow
+              ? { ok: Boolean(checkRow.ok), detail: String(checkRow.detail), checked_at: String(checkRow.checked_at) }
+              : null,
+          },
+        ];
+      }),
+    );
+    res.json({ ...c, availability });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'MODEL_CONFIG_READ_FAILED' });
+  }
+});
+
+app.put('/api/model-config', (req, res) => {
+  try {
+    const updated = saveModelConfiguration(Number(req.body?.expectedVersion), req.body?.configuration);
+    res.json(updated);
+  } catch (err) {
+    const code = err instanceof Error ? err.message : 'MODEL_CONFIG_SAVE_FAILED';
+    const status = code === 'MODEL_VERSION_CONFLICT' ? 409 : 400;
+    res.status(status).json({ error: code });
+  }
+});
+
+app.post('/api/model-config/import-env', (_req, res) => {
+  try {
+    const c = readModelConfiguration();
+    res.json(seedEnvCredentials(c.configuration.profiles));
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'IMPORT_ENV_FAILED' });
+  }
+});
+
+app.put('/api/model-config/:id/credentials', (req, res) => {
+  try {
+    const c = readModelConfiguration();
+    const p = c.configuration.profiles.find((x) => x.id === req.params.id);
+    if (!p) return res.status(404).json({ error: 'MODEL_PROFILE_NOT_FOUND' });
+    const out = saveProfileCredential(p.id, {
+      apiKey: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
+      clearKey: req.body?.clearKey === true,
+      baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
+    });
+    return res.json(out);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'CREDENTIAL_SAVE_FAILED' });
+  }
+});
+
+app.delete('/api/model-config/:id/credentials', (req, res) => {
+  try {
+    res.json(clearProfileCredential(req.params.id));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'CREDENTIAL_CLEAR_FAILED' });
+  }
+});
+
+app.post('/api/model-config/:id/check', async (req, res) => {
+  try {
+    const result = await checkProfileConnection(req.params.id);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'CONNECTION_CHECK_FAILED' });
+  }
+});
+
+app.get('/api/model-config/statistics', (req, res) => {
+  try {
+    const days = Number(req.query.days || 7);
+    const feature = req.query.feature ? String(req.query.feature) : undefined;
+    res.json(getModelStatistics(days, feature));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'INVALID_STATS_FILTER' });
+  }
+});
+
+app.get('/api/model-config/history', (_req, res) => {
+  res.json({ items: getConfigurationHistory() });
+});
+
+// ============================================================================
+// CREATIVE SKILLS ROUTES
+// ============================================================================
+app.get('/api/creative-skills', (_req, res) => {
+  res.json(readCreativeSkills());
+});
+
+app.put('/api/creative-skills', (req, res) => {
+  try {
+    res.json(saveCreativeSkills(Number(req.body?.expectedVersion), req.body?.configuration));
+  } catch (err) {
+    const code = err instanceof Error ? err.message : 'CREATIVE_SKILLS_SAVE_FAILED';
+    res.status(code === 'CREATIVE_SKILL_CONFLICT' ? 409 : 400).json({ error: code });
+  }
+});
+
+// ============================================================================
+// STUDIO PROJECTS & 4-STAGE VIDEO ORCHESTRATION ROUTES
+// ============================================================================
+app.get('/api/projects', (_req, res) => {
+  res.json({ items: listProjects() });
+});
+
+app.post('/api/projects', (req, res) => {
+  try {
+    res.json(createNewProject(req.body || {}));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'CREATE_PROJECT_FAILED' });
+  }
+});
+
+app.get('/api/projects/:id', (req, res) => {
+  const project = getProject(req.params.id);
+  if (!project) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+  return res.json({
+    project,
+    artifacts: listProjectArtifacts(project.id),
+    batch: getBatchStatus(project.id),
+  });
+});
+
+app.put('/api/projects/:id', (req, res) => {
+  try {
+    const existing = getProject(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    const incoming = req.body?.project as any;
+    if (!incoming || incoming.id !== existing.id) {
+      return res.status(400).json({ error: 'INVALID_PROJECT_PAYLOAD' });
+    }
+    const saved = saveProject(incoming);
+    return res.json({ project: saved, artifacts: listProjectArtifacts(saved.id) });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'PROJECT_SAVE_FAILED' });
+  }
+});
+
+// Stage 1: Screenwriter & Ingredients
+app.post('/api/projects/:id/screenwriter', async (req, res) => {
+  try {
+    const out = await runScreenwriterStage(req.params.id);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'SCREENWRITER_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/ingredients/:ingredientId/image', async (req, res) => {
+  try {
+    const out = await generateIngredientReferenceImage(req.params.id, req.params.ingredientId);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'INGREDIENT_IMAGE_FAILED' });
+  }
+});
+
+// Stage 2: Director Conception & Storyboard
+app.post('/api/projects/:id/director/conception', async (req, res) => {
+  try {
+    const out = await runDirectorConceptionStage(req.params.id);
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'DIRECTOR_CONCEPTION_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/director/storyboard', async (req, res) => {
+  try {
+    const out = await runDirectorStoryboardStage(req.params.id);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'DIRECTOR_STORYBOARD_FAILED' });
+  }
+});
+
+// Stage 3: Shot Keyframes, Takes, Upload, Batch, Continuity, Audio & Google Flow Export
+app.post('/api/projects/:id/shots/:index/keyframe', async (req, res) => {
+  try {
+    const slot = req.body?.slot === 'end' ? 'end' : 'start';
+    const out = await generateShotKeyframe(req.params.id, Number(req.params.index), slot);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'KEYFRAME_GENERATION_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/shots/:index/take', async (req, res) => {
+  try {
+    const out = await generateShotVideoTake(req.params.id, Number(req.params.index));
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'SHOT_TAKE_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/shots/:index/upload', (req, res) => {
+  try {
+    const project = getProject(req.params.id);
+    if (!project) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    const idx = Number(req.params.index);
+    const shot = project.storyboard[idx];
+    if (!shot) return res.status(404).json({ error: 'SHOT_NOT_FOUND' });
+
+    const { dataBase64, mimeType, filename } = req.body || {};
+    if (typeof dataBase64 !== 'string' || !['video/mp4', 'image/png', 'image/jpeg'].includes(mimeType)) {
+      return res.status(400).json({ error: 'UNSUPPORTED_MEDIA_UPLOAD' });
+    }
+    const bytes = Buffer.from(dataBase64, 'base64');
+    if (!bytes.length || bytes.length > 28 * 1024 * 1024) {
+      return res.status(400).json({ error: 'UPLOAD_SIZE_INVALID' });
+    }
+
+    const isVideo = mimeType === 'video/mp4';
+    const artifact = saveMediaArtifact({
+      projectId: project.id,
+      kind: isVideo ? 'video' : 'image',
+      title: `外部导入素材 (Google Flow) · 第 ${idx + 1} 镜 · ${String(filename || 'clip').slice(0, 40)}`,
+      mimeType,
+      bytes,
+      sourceMode: 'uploaded',
+      model: 'external-upload',
+      metadata: { shotIndex: idx, filename },
+    });
+
+    if (isVideo) {
+      const take = {
+        id: `take_up_${Date.now().toString(36)}`,
+        artifactId: artifact.id,
+        kind: 'video' as const,
+        route: shot.productionRoute,
+        model: 'Google Flow / Uploaded MP4',
+        sourceMode: 'uploaded' as const,
+        durationSec: shot.durationSec,
+        createdAt: artifact.createdAt,
+      };
+      shot.takes = [take, ...shot.takes];
+      shot.activeTakeArtifactId = artifact.id;
+    } else {
+      shot.startFrameArtifactId = artifact.id;
+    }
+
+    const saved = saveProject(project);
+    return res.json({ project: saved, artifactId: artifact.id, artifacts: listProjectArtifacts(project.id) });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'UPLOAD_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/batch', async (req, res) => {
+  try {
+    const job = await startBatchProduction(
+      req.params.id,
+      Array.isArray(req.body?.shotIndices) ? req.body.shotIndices : undefined,
+      req.body?.generateKeyframesFirst !== false,
+    );
+    res.json(job);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'BATCH_START_FAILED' });
+  }
+});
+
+app.get('/api/projects/:id/batch', (req, res) => {
+  res.json({ batch: getBatchStatus(req.params.id) });
+});
+
+app.post('/api/projects/:id/continuity-review', async (req, res) => {
+  try {
+    res.json(await runContinuityReview(req.params.id));
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'CONTINUITY_REVIEW_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/audio/narration', async (req, res) => {
+  try {
+    const out = await generateProjectNarration(req.params.id, Boolean(req.body?.autoFitTimeline));
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'NARRATION_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/audio/score', async (req, res) => {
+  try {
+    const out = await generateProjectScore(req.params.id);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'SCORE_FAILED' });
+  }
+});
+
+app.get('/api/projects/:id/google-flow-pack', (req, res) => {
+  try {
+    const pack = buildGoogleFlowScenebuilderPackage(req.params.id);
+    res.json(pack);
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'FLOW_PACK_FAILED' });
+  }
+});
+
+// Stage 4: Master Multi-Track FFmpeg Compositor & Version History
+app.post('/api/projects/:id/compose', async (req, res) => {
+  try {
+    const out = await composeProjectMasterVideo(req.params.id, {
+      highQuality: Boolean(req.body?.highQuality),
+      autoPrepareMissing: req.body?.autoPrepareMissing !== false,
+    });
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'MASTER_COMPOSE_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/runs/:runId/restore', (req, res) => {
+  try {
+    const project = restoreStoryboardFromRun(req.params.id, req.params.runId);
+    res.json({ project });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'RUN_RESTORE_FAILED' });
+  }
+});
+
+// Media binary streaming (supports HTTP Range requests for HTML5 <video> & <audio> scrubbing!)
+app.get('/api/media/:id', (req, res) => {
+  const found = readMediaBytes(req.params.id);
+  if (!found) return res.status(404).json({ error: 'MEDIA_NOT_FOUND' });
+
+  const { record, bytes } = found;
+  const total = bytes.length;
+  res.setHeader('Content-Type', record.mimeType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  if (req.query.download === '1') {
+    res.setHeader('Content-Disposition', `attachment; filename="${record.filename}"`);
+  }
+
+  const range = req.headers.range;
+  if (range) {
+    const match = /bytes=(\d+)-(\d*)/.exec(range);
+    if (match) {
+      const start = Number(match[1]);
+      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+      if (start >= 0 && start <= end && end < total) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        return res.end(bytes.subarray(start, end + 1));
+      }
+    }
+  }
+
+  res.setHeader('Content-Length', String(total));
+  return res.end(bytes);
+});
+
+// ============================================================================
+// BUILT-IN MCP SERVER ENDPOINTS (JSON-RPC 2.0 Streamable HTTP + Tool Manifest)
+// ============================================================================
+app.get('/api/mcp/info', (_req, res) => {
+  res.json({ server: MCP_SERVER_INFO, tools: MCP_TOOLS });
+});
+
+app.post('/api/mcp', async (req, res) => {
+  const response = await handleMcpJsonRpc(req.body || {});
+  res.json(response);
+});
+
+// Serve built SPA in production
+const distDir = path.resolve(process.cwd(), 'dist');
+if (existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    return res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+const port = Number(process.env.PORT || 8080);
+const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+
+if (process.env.NODE_ENV !== 'test') {
+  ensureSeedProject();
+  app.listen(port, host, () => {
+    console.log(`FlowStage Studio Server listening at http://localhost:${port}`);
+  });
+}
