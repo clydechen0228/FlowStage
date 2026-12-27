@@ -335,12 +335,39 @@ export function saveModelConfiguration(expectedVersion: number, rawConfig: unkno
   return { version, configuration };
 }
 
+const AI_STUDIO_SHARED_KEY_IDS = [
+  'gemini-pro-studio',
+  'gemini-flash-studio',
+  'scentora-gemini-text',
+  'scentora-gemini-lite',
+  'nanobanana-studio',
+  'veo31-studio',
+  'scentora-gemini-omni',
+  'gemini-tts-studio',
+  'lyria-studio',
+  'scentora-lyria-full',
+];
+
+function isAiStudioProvider(provider: ModelProvider): boolean {
+  return !isVertexProvider(provider) && !isOpenAiCompatProvider(provider);
+}
+
+function findSharedAiStudioCredential(): CachedCredential | null {
+  for (const id of AI_STUDIO_SHARED_KEY_IDS) {
+    const c = secretCache.get(id);
+    if (c?.apiKey?.trim()) return c;
+  }
+  return null;
+}
+
 export function resolveModelKey(p: ModelProfile): string {
   const cached = secretCache.get(p.id)?.apiKey?.trim();
   if (cached) return cached;
   if (p.keyRef && process.env[p.keyRef]?.trim()) return process.env[p.keyRef]!.trim();
-  if (!isVertexProvider(p.provider) && !isOpenAiCompatProvider(p.provider) && process.env.GEMINI_API_KEY?.trim()) {
-    return process.env.GEMINI_API_KEY.trim();
+  if (isAiStudioProvider(p.provider)) {
+    const shared = findSharedAiStudioCredential();
+    if (shared?.apiKey?.trim()) return shared.apiKey.trim();
+    if (process.env.GEMINI_API_KEY?.trim()) return process.env.GEMINI_API_KEY.trim();
   }
   return '';
 }
@@ -355,23 +382,25 @@ export function resolveModelUrl(p: ModelProfile): string {
 
 export function modelCredentialMeta(p: ModelProfile) {
   const cached = secretCache.get(p.id);
+  const shared = !cached?.apiKey && isAiStudioProvider(p.provider) ? findSharedAiStudioCredential() : null;
   const envKey =
     (p.keyRef ? process.env[p.keyRef]?.trim() || '' : '') ||
-    (!isVertexProvider(p.provider) && !isOpenAiCompatProvider(p.provider) ? process.env.GEMINI_API_KEY?.trim() || '' : '');
+    (isAiStudioProvider(p.provider) ? process.env.GEMINI_API_KEY?.trim() || '' : '');
   const envUrl = p.urlRef ? process.env[p.urlRef]?.trim() || '' : p.id === 'deepseek-compat' ? 'https://api.deepseek.com/v1' : '';
   const hasAdc = isVertexProvider(p.provider) && Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.GOOGLE_CLOUD_PROJECT);
-  const keySource = cached?.apiKey ? cached.source : envKey ? 'env' : hasAdc ? 'adc' : 'none';
+  const effectiveKey = cached?.apiKey || shared?.apiKey || envKey;
+  const keySource = cached?.apiKey ? cached.source : shared?.apiKey ? shared.source : envKey ? 'env' : hasAdc ? 'adc' : 'none';
   const urlSource = cached?.baseUrl ? cached.source : envUrl ? 'env' : 'none';
   const digest = createHash('sha256')
-    .update(`${cached?.apiKey || envKey}|${cached?.baseUrl || envUrl}|${p.gcpProject || ''}|${p.gcpLocation || ''}`)
+    .update(`${effectiveKey}|${cached?.baseUrl || envUrl}|${p.gcpProject || ''}|${p.gcpLocation || ''}`)
     .digest('hex')
     .slice(0, 16);
 
   return {
     onlineConfigured: Boolean(cached && (cached.apiKey || cached.baseUrl)),
-    keyConfigured: Boolean(cached?.apiKey || envKey || (isVertexProvider(p.provider) && p.gcpProject)),
+    keyConfigured: Boolean(effectiveKey || (isVertexProvider(p.provider) && p.gcpProject)),
     keySource,
-    keyMask: cached?.apiKeyMask || (envKey ? maskSecret(envKey) : ''),
+    keyMask: cached?.apiKeyMask || shared?.apiKeyMask || (envKey ? maskSecret(envKey) : ''),
     urlConfigured: !isOpenAiCompatProvider(p.provider) || Boolean(cached?.baseUrl || envUrl),
     urlSource,
     baseUrl: cached?.baseUrl || envUrl,

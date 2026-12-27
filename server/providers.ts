@@ -134,20 +134,48 @@ async function callSingleTextProfile(
         ...(baseUrl ? { baseUrl } : {}),
       },
     });
-    const res = await ai.models.generateContent({
-      model: profile.model,
-      contents: userPrompt,
-      config: {
-        systemInstruction,
-        temperature: opts.temperature ?? 0.55,
-        ...(opts.json ? { responseMimeType: 'application/json' } : {}),
-        ...(opts.maxOutputTokens ? { maxOutputTokens: opts.maxOutputTokens } : {}),
-      },
-    });
+    const res = await withTransientRetry(() =>
+      ai.models.generateContent({
+        model: profile.model,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+          temperature: opts.temperature ?? 0.55,
+          ...(opts.json ? { responseMimeType: 'application/json' } : {}),
+          ...(opts.maxOutputTokens ? { maxOutputTokens: opts.maxOutputTokens } : {}),
+        },
+      }),
+    );
     const text = res.text || '';
     if (!text.trim()) throw Object.assign(new Error('TEXT_EMPTY'), { code: 'TEXT_EMPTY' });
     return { text, model: profile.model, provider: profile.provider, usageMetadata: res.usageMetadata };
   });
+}
+
+function isTransientCapacityError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const status = (err as any)?.status || (err as any)?.code;
+  return (
+    status === 503 ||
+    status === 429 ||
+    /\b(503|429)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|try again later/i.test(msg)
+  );
+}
+
+async function withTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts || !isTransientCapacityError(err)) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 1200 * attempt));
+    }
+  }
+  throw lastErr;
 }
 
 export async function invokeTextOrNull(
@@ -164,6 +192,15 @@ export async function invokeTextOrNull(
   if (primary.fallbackId) {
     const fb = configuration.profiles.find((p) => p.id === primary.fallbackId && p.enabled);
     if (fb) candidates.push(fb);
+  }
+  // Automatically add gemini-3.1-flash-lite as high-demand (503/429) failover for Gemini AI Studio text profiles
+  if (primary.provider === 'gemini_text' && primary.model !== 'gemini-3.1-flash-lite') {
+    const lite = configuration.profiles.find(
+      (p) => p.provider === 'gemini_text' && p.model === 'gemini-3.1-flash-lite' && p.enabled,
+    );
+    if (lite && !candidates.some((c) => c.id === lite.id)) {
+      candidates.push(lite);
+    }
   }
 
   const runnable = candidates.filter(hasLiveCredentials);
