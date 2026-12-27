@@ -62,25 +62,59 @@ export async function verifyFirebaseBearer(authHeader?: string): Promise<{ uid: 
   }
 }
 
+let firestoreWriteQuotaTrippedUntil = 0;
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /RESOURCE_EXHAUSTED|Quota limit exceeded|Free daily write units/i.test(msg);
+}
+
+function withFastTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`FIRESTORE_TIMEOUT_${ms}MS`)), ms);
+    promise.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
 export async function cloudWriteDoc(collectionName: string, docId: string, data: Record<string, unknown>): Promise<void> {
   const fs = getCloudFirestore();
-  if (!fs) return;
+  if (!fs || Date.now() < firestoreWriteQuotaTrippedUntil) return;
   try {
-    await fs.collection(collectionName).doc(docId).set(
-      { ...data, _syncedAt: new Date().toISOString() },
-      { merge: true },
+    await withFastTimeout(
+      fs.collection(collectionName).doc(docId).set(
+        { ...data, _syncedAt: new Date().toISOString() },
+        { merge: true },
+      ),
+      6000,
     );
   } catch (err) {
-    console.warn(`[CloudStore] Write ${collectionName}/${docId} failed:`, err instanceof Error ? err.message : String(err));
+    if (isQuotaError(err)) {
+      firestoreWriteQuotaTrippedUntil = Date.now() + 30 * 60 * 1000;
+      console.warn('[CloudStore] Firestore daily write quota exhausted; pausing cloud writes for 30m (local SQLite/disk remains active).');
+    } else {
+      console.warn(`[CloudStore] Write ${collectionName}/${docId} failed:`, err instanceof Error ? err.message : String(err));
+    }
   }
 }
 
 export async function cloudDeleteDoc(collectionName: string, docId: string): Promise<void> {
   const fs = getCloudFirestore();
-  if (!fs) return;
+  if (!fs || Date.now() < firestoreWriteQuotaTrippedUntil) return;
   try {
-    await fs.collection(collectionName).doc(docId).delete();
+    await withFastTimeout(fs.collection(collectionName).doc(docId).delete(), 6000);
   } catch (err) {
+    if (isQuotaError(err)) {
+      firestoreWriteQuotaTrippedUntil = Date.now() + 30 * 60 * 1000;
+    }
     console.warn(`[CloudStore] Delete ${collectionName}/${docId} failed:`, err instanceof Error ? err.message : String(err));
   }
 }
@@ -98,8 +132,7 @@ export async function cloudReadCollection(collectionName: string): Promise<Array
 }
 
 // ============================================================================
-// PERMANENT CLOUD MEDIA PERSISTENCE (Chunked native Bytes in Firestore)
-// Survives Cloud Run restarts, scale-to-zero, and new revision deployments.
+// CLOUD MEDIA PERSISTENCE (Chunked native Bytes in Firestore, fail-fast on quota)
 // ============================================================================
 const MEDIA_COLLECTION = 'flowstage_media_artifacts';
 const MEDIA_CHUNK_SIZE = 700 * 1024; // 700 KiB per doc (safely under Firestore's 1 MiB limit)
@@ -137,7 +170,7 @@ export async function cloudSaveMediaArtifact(
   bytes: Buffer,
 ): Promise<boolean> {
   const fs = getCloudFirestore();
-  if (!fs) return false;
+  if (!fs || Date.now() < firestoreWriteQuotaTrippedUntil) return false;
   if (bytes.length > MEDIA_MAX_BYTES) {
     console.warn(`[CloudStore] Media ${record.id} (${bytes.length} bytes) exceeds cloud cap, keeping local only.`);
     return false;
@@ -146,7 +179,7 @@ export async function cloudSaveMediaArtifact(
   try {
     const docRef = fs.collection(MEDIA_COLLECTION).doc(record.id);
     const chunkCount = Math.max(1, Math.ceil(bytes.length / MEDIA_CHUNK_SIZE));
-    const BATCH_CONCURRENCY = 8;
+    const BATCH_CONCURRENCY = 4;
 
     for (let start = 0; start < chunkCount; start += BATCH_CONCURRENCY) {
       const end = Math.min(chunkCount, start + BATCH_CONCURRENCY);
@@ -161,33 +194,41 @@ export async function cloudSaveMediaArtifact(
           }),
         );
       }
-      await Promise.all(writes);
+      await withFastTimeout(Promise.all(writes), 8000);
     }
 
     // Write manifest last so readers only see complete artifacts
-    await docRef.set({
-      id: record.id,
-      projectId: record.projectId,
-      kind: record.kind,
-      title: record.title,
-      mimeType: record.mimeType,
-      byteSize: record.byteSize,
-      sha256: record.sha256,
-      filename: record.filename,
-      durationSec: record.durationSec ?? null,
-      width: record.width ?? null,
-      height: record.height ?? null,
-      sourceMode: record.sourceMode,
-      model: record.model ?? null,
-      metadataJson: record.metadata ? JSON.stringify(record.metadata) : null,
-      createdAt: record.createdAt,
-      chunkCount,
-      chunkSize: MEDIA_CHUNK_SIZE,
-      _syncedAt: new Date().toISOString(),
-    });
+    await withFastTimeout(
+      docRef.set({
+        id: record.id,
+        projectId: record.projectId,
+        kind: record.kind,
+        title: record.title,
+        mimeType: record.mimeType,
+        byteSize: record.byteSize,
+        sha256: record.sha256,
+        filename: record.filename,
+        durationSec: record.durationSec ?? null,
+        width: record.width ?? null,
+        height: record.height ?? null,
+        sourceMode: record.sourceMode,
+        model: record.model ?? null,
+        metadataJson: record.metadata ? JSON.stringify(record.metadata) : null,
+        createdAt: record.createdAt,
+        chunkCount,
+        chunkSize: MEDIA_CHUNK_SIZE,
+        _syncedAt: new Date().toISOString(),
+      }),
+      6000,
+    );
     return true;
   } catch (err) {
-    console.warn(`[CloudStore] Save media ${record.id} failed:`, err instanceof Error ? err.message : String(err));
+    if (isQuotaError(err) || (err instanceof Error && err.message.startsWith('FIRESTORE_TIMEOUT_'))) {
+      firestoreWriteQuotaTrippedUntil = Date.now() + 30 * 60 * 1000;
+      console.warn(`[CloudStore] Media ${record.id} cloud sync skipped (Firestore quota/timeout); kept on local disk.`);
+    } else {
+      console.warn(`[CloudStore] Save media ${record.id} failed:`, err instanceof Error ? err.message : String(err));
+    }
     return false;
   }
 }
