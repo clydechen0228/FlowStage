@@ -47,6 +47,7 @@ export const ProductionStage: React.FC<{
   onRunContinuityReview: () => Promise<void>;
   onGenerateNarration: (autoFit: boolean) => Promise<void>;
   onGenerateScore: () => Promise<void>;
+  onUploadScore: (payload: { dataBase64: string; mimeType: string; filename: string }) => Promise<void>;
   onNextStage: () => void;
 }> = ({
   project,
@@ -63,6 +64,7 @@ export const ProductionStage: React.FC<{
   onRunContinuityReview,
   onGenerateNarration,
   onGenerateScore,
+  onUploadScore,
   onNextStage,
 }) => {
   const [autoFitTts, setAutoFitTts] = useState(false);
@@ -730,22 +732,48 @@ export const ProductionStage: React.FC<{
               />
             </label>
 
-            <button
-              id="btn-gen-score"
-              type="button"
-              className="btn btn-secondary"
-              disabled={busy}
-              onClick={() => void onGenerateScore()}
-            >
-              <Music size={14} />
-              生成并归档原创{project.audio.musicVocalMode === 'song' ? '中文歌曲' : '电影配乐'}
-            </button>
+            <div className="row-wrap">
+              <button
+                id="btn-gen-score"
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={() => void onGenerateScore()}
+              >
+                <Music size={14} />
+                生成并归档原创{project.audio.musicVocalMode === 'song' ? '中文歌曲' : '电影配乐'}
+              </button>
+              <label className="btn btn-ghost" style={{ cursor: 'pointer' }}>
+                <Upload size={14} />
+                上传自定义配乐 (MP3/WAV)
+                <input
+                  type="file"
+                  accept="audio/mpeg,audio/mp3,audio/wav,audio/mp4,audio/m4a"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const dataBase64 = await fileToBase64(file);
+                    await onUploadScore({
+                      dataBase64,
+                      mimeType: file.type || 'audio/mpeg',
+                      filename: file.name,
+                    });
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
 
             {project.audio.musicArtifactId && (
               <div className="panel-inset stack-sm">
                 <div className="row-between" style={{ fontSize: 12 }}>
-                  <span className={`badge ${project.audio.musicSourceMode === 'live_ai' ? 'badge-jade' : 'badge-amber'}`}>
-                    {project.audio.musicSourceMode === 'live_ai' ? 'Google Lyria 生成' : '内置合成器原创'} ·{' '}
+                  <span className={`badge ${project.audio.musicSourceMode === 'live_ai' || project.audio.musicSourceMode === 'uploaded' ? 'badge-jade' : 'badge-amber'}`}>
+                    {project.audio.musicSourceMode === 'live_ai'
+                      ? 'Google Lyria 生成'
+                      : project.audio.musicSourceMode === 'uploaded'
+                        ? '自定义上传配乐'
+                        : '内置合成器兜底'} ·{' '}
                     {project.audio.measuredMusicSec}s
                   </span>
                   <span className="mono" style={{ color: 'var(--text-muted)' }}>

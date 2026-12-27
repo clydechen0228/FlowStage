@@ -80,6 +80,10 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
   const [externalMcpProbes, setExternalMcpProbes] = useState<
     Record<string, { ok: boolean; serverName?: string; latencyMs: number; tools: Array<{ name: string }>; error?: string }>
   >({});
+  const [discoveringId, setDiscoveringId] = useState('');
+  const [discoveredModels, setDiscoveredModels] = useState<
+    Record<string, { ok: boolean; models: string[]; detail: string }>
+  >({});
 
   const loadAll = async (silent = false) => {
     setBusy(true);
@@ -661,6 +665,39 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
                       配置密钥 / 地址
                     </button>
                     <button
+                      id={`btn-discover-models-${p.id}`}
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busy || discoveringId === p.id}
+                      onClick={async () => {
+                        setDiscoveringId(p.id);
+                        try {
+                          const res = await apiRequest(`/api/model-config/${encodeURIComponent(p.id)}/discover-models`, {
+                            method: 'POST',
+                            body: JSON.stringify(
+                              isCredOpen
+                                ? {
+                                    baseUrl: credBaseUrl.trim() || undefined,
+                                    apiKey: credApiKey.trim() || undefined,
+                                  }
+                                : {},
+                            ),
+                          });
+                          setDiscoveredModels((prev) => ({ ...prev, [p.id]: res }));
+                        } catch (e) {
+                          setDiscoveredModels((prev) => ({
+                            ...prev,
+                            [p.id]: { ok: false, models: [], detail: (e as Error).message },
+                          }));
+                        } finally {
+                          setDiscoveringId('');
+                        }
+                      }}
+                    >
+                      <PlugZap size={13} />
+                      {discoveringId === p.id ? '拉取中…' : '拉取可用模型'}
+                    </button>
+                    <button
                       id={`btn-check-conn-${p.id}`}
                       type="button"
                       className="btn btn-secondary btn-sm"
@@ -671,6 +708,17 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
                       <PlugZap size={13} />
                       {checkingId === p.id ? '核验中…' : '测试连接'}
                     </button>
+                    {dirty && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={busy}
+                        onClick={() => void saveConfig()}
+                      >
+                        <Save size={13} />
+                        保存修改
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
@@ -693,6 +741,39 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
                       复制
                     </button>
                   </div>
+
+                  {discoveredModels[p.id] && (
+                    <div className="panel-inset stack-sm" style={{ padding: '10px 12px' }}>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: discoveredModels[p.id].ok ? 'var(--accent-jade)' : 'var(--accent-rose)',
+                        }}
+                      >
+                        {discoveredModels[p.id].detail}
+                      </div>
+                      {discoveredModels[p.id].models.length > 0 && (
+                        <label className="field-label" style={{ marginBottom: 0 }}>
+                          选择远端可用模型（选中后自动填入上方 Model Name，点「保存修改」生效）
+                          <select
+                            id={`select-discovered-${p.id}`}
+                            className="select mono"
+                            value={discoveredModels[p.id].models.includes(p.model) ? p.model : ''}
+                            onChange={(e) => {
+                              if (e.target.value) patchProfile(p.id, { model: e.target.value });
+                            }}
+                          >
+                            <option value="">-- 从 {discoveredModels[p.id].models.length} 个远端模型中选择 --</option>
+                            {discoveredModels[p.id].models.map((mid) => (
+                              <option key={mid} value={mid}>
+                                {mid}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                  )}
 
                   {av.check && (
                     <div className={`banner ${av.check.ok ? 'banner-ok' : 'banner-error'}`}>

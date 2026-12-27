@@ -8,6 +8,7 @@ import {
   checkProfileConnection,
   clearProfileCredential,
   connectionHash,
+  discoverProfileModels,
   getConfigurationHistory,
   getModelStatistics,
   hydrateModelsAndSkillsFromCloud,
@@ -154,6 +155,18 @@ app.post('/api/model-config/:id/check', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'CONNECTION_CHECK_FAILED' });
+  }
+});
+
+app.post('/api/model-config/:id/discover-models', async (req, res) => {
+  try {
+    const result = await discoverProfileModels(req.params.id, {
+      baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
+      apiKey: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'MODEL_DISCOVERY_FAILED' });
   }
 });
 
@@ -387,6 +400,39 @@ app.post('/api/projects/:id/audio/score', async (req, res) => {
     res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'SCORE_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/audio/score/upload', (req, res) => {
+  try {
+    const project = getProject(req.params.id);
+    if (!project) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    const { dataBase64, mimeType, filename } = req.body || {};
+    const validMime = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/m4a'];
+    if (typeof dataBase64 !== 'string' || !validMime.includes(String(mimeType || ''))) {
+      return res.status(400).json({ error: 'UNSUPPORTED_AUDIO_UPLOAD' });
+    }
+    const bytes = Buffer.from(dataBase64, 'base64');
+    if (!bytes.length || bytes.length > 25 * 1024 * 1024) {
+      return res.status(400).json({ error: 'AUDIO_SIZE_INVALID' });
+    }
+    const artifact = saveMediaArtifact({
+      projectId: project.id,
+      kind: 'audio',
+      title: `自定义配乐 · ${String(filename || 'score.mp3').slice(0, 48)}`,
+      mimeType: mimeType === 'audio/mp3' ? 'audio/mpeg' : mimeType,
+      bytes,
+      sourceMode: 'uploaded',
+      model: `自定义上传 (${String(filename || 'audio').slice(0, 32)})`,
+    });
+    project.audio.musicArtifactId = artifact.id;
+    project.audio.musicSourceMode = 'uploaded';
+    project.audio.musicModel = `自定义配乐 · ${String(filename || 'score').slice(0, 32)}`;
+    project.audio.measuredMusicSec = project.targetDurationSec;
+    const saved = saveProject(project);
+    return res.json({ project: saved, artifactId: artifact.id, artifacts: listProjectArtifacts(project.id) });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'AUDIO_UPLOAD_FAILED' });
   }
 });
 

@@ -577,6 +577,153 @@ export async function checkProfileConnection(profileId: string): Promise<{ ok: b
   return { ok, detail };
 }
 
+export async function discoverProfileModels(
+  profileId: string,
+  override?: { baseUrl?: string; apiKey?: string },
+): Promise<{
+  ok: boolean;
+  models: string[];
+  total: number;
+  endpoint?: string;
+  detail: string;
+}> {
+  const { configuration } = readModelConfiguration();
+  const p = configuration.profiles.find((x) => x.id === profileId);
+  if (!p) throw new Error('MODEL_PROFILE_NOT_FOUND');
+
+  const key = override?.apiKey?.trim() || resolveModelKey(p);
+  const rawBaseUrl = override?.baseUrl?.trim() || resolveModelUrl(p);
+  const baseUrl = rawBaseUrl ? validateBaseUrl(rawBaseUrl) : '';
+
+  if (isVertexProvider(p.provider)) {
+    const curated = [
+      'gemini-3.8-flash',
+      'gemini-3.1-flash-lite',
+      'imagen-4.0-generate-001',
+      'veo-3.1-generate-001',
+      'lyria-002',
+      'cmn-CN-Chirp3-HD-Aoede',
+      'cmn-CN-Chirp3-HD-Charon',
+      'cmn-CN-Chirp3-HD-Fenrir',
+    ];
+    return {
+      ok: true,
+      models: curated,
+      total: curated.length,
+      endpoint: 'Vertex AI Publisher Catalog',
+      detail: `已加载 Vertex AI 常用模型列表（${curated.length} 项）`,
+    };
+  }
+
+  if (isOpenAiCompatProvider(p.provider)) {
+    if (!baseUrl) {
+      return {
+        ok: false,
+        models: [],
+        total: 0,
+        detail: '请先在「配置密钥 / 地址」填写兼容网关 Base URL（如 http://your-host:port/v1）',
+      };
+    }
+    const clean = baseUrl.replace(/\/$/, '');
+    const modelsUrl = new URL(clean + '/models');
+    try {
+      const headers: Record<string, string> = key ? { Authorization: `Bearer ${key}` } : {};
+      const resp = await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(12000) });
+      if (!resp.ok) {
+        return {
+          ok: false,
+          models: [],
+          total: 0,
+          endpoint: modelsUrl.toString(),
+          detail: `远端网关返回 HTTP ${resp.status}（请检查 API Key 或 Base URL 是否正确）`,
+        };
+      }
+      const body = (await resp.json().catch(() => ({}))) as any;
+      const rawList = Array.isArray(body?.data)
+        ? body.data
+        : Array.isArray(body?.models)
+          ? body.models
+          : Array.isArray(body)
+            ? body
+            : [];
+      const models = Array.from(
+        new Set<string>(
+          rawList
+            .map((m: any) => (typeof m === 'string' ? m : String(m?.id || m?.name || '').trim()))
+            .filter(Boolean),
+        ),
+      );
+      return {
+        ok: true,
+        models,
+        total: models.length,
+        endpoint: modelsUrl.toString(),
+        detail: models.length
+          ? `已从网关拉取到 ${models.length} 个可用模型，点选即可自动填入`
+          : '网关连通正常，但 /models 返回列表为空',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        models: [],
+        total: 0,
+        endpoint: modelsUrl.toString(),
+        detail: `连接网关失败：${err instanceof Error ? err.message : 'NETWORK_ERROR'}`,
+      };
+    }
+  }
+
+  // Google AI Studio (/v1beta/models)
+  if (!key) {
+    return {
+      ok: false,
+      models: [],
+      total: 0,
+      detail: '请先配置 Google AI Studio API Key，再拉取可用模型列表',
+    };
+  }
+  const origin = baseUrl ? baseUrl.replace(/\/$/, '') : 'https://generativelanguage.googleapis.com';
+  const url = new URL(`${origin}/v1beta/models?pageSize=200`);
+  try {
+    const resp = await fetch(url, {
+      headers: { 'x-goog-api-key': key },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!resp.ok) {
+      return {
+        ok: false,
+        models: [],
+        total: 0,
+        endpoint: url.origin + url.pathname,
+        detail: `Google AI Studio 返回 HTTP ${resp.status}，请检查 API Key`,
+      };
+    }
+    const body = (await resp.json().catch(() => ({}))) as { models?: Array<{ name?: string }> };
+    const models = Array.from(
+      new Set<string>(
+        (body.models || [])
+          .map((m) => String(m?.name || '').replace(/^models\//, '').trim())
+          .filter(Boolean),
+      ),
+    );
+    return {
+      ok: true,
+      models,
+      total: models.length,
+      endpoint: url.origin + url.pathname,
+      detail: `已从 Google AI Studio 拉取到 ${models.length} 个可用模型，点选即可自动填入`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      models: [],
+      total: 0,
+      endpoint: url.origin + url.pathname,
+      detail: `拉取失败：${err instanceof Error ? err.message : 'NETWORK_ERROR'}`,
+    };
+  }
+}
+
 export function getSelectedProfile(feature: ModelFeature): ModelProfile & { configurationVersion: number } {
   const { version, configuration } = readModelConfiguration();
   const profile = configuration.profiles.find((p) => p.id === configuration.bindings[feature]);

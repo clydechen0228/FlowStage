@@ -443,6 +443,16 @@ export const App: React.FC = () => {
                     setArtifacts(res.artifacts || []);
                   })
                 }
+                onUploadScore={(payload) =>
+                  runAction('已导入自定义配乐音轨并绑定至当前影片。', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/audio/score/upload`, {
+                      method: 'POST',
+                      body: JSON.stringify(payload),
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                  })
+                }
                 onNextStage={() => setStage('compositor')}
               />
             )}
