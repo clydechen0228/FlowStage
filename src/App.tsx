@@ -9,9 +9,24 @@ import { CompositorStage } from './components/CompositorStage';
 import { ModelSettingsPage } from './components/ModelSettingsPage';
 
 type StageId = 'writer' | 'director' | 'production' | 'compositor' | 'models';
+const VALID_STAGES: StageId[] = ['writer', 'director', 'production', 'compositor', 'models'];
+
+function readHashStage(): StageId {
+  const h = window.location.hash.replace(/^#\/?/, '') as StageId;
+  return VALID_STAGES.includes(h) ? h : 'writer';
+}
 
 export const App: React.FC = () => {
-  const [stage, setStage] = useState<StageId>('writer');
+  const [stage, setStageState] = useState<StageId>(() => readHashStage());
+  const setStage = useCallback((next: StageId) => {
+    setStageState(next);
+    window.history.replaceState(null, '', `#${next}`);
+  }, []);
+  useEffect(() => {
+    const onHash = () => setStageState(readHashStage());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   const [projects, setProjects] = useState<Array<{ id: string; title: string; aspectRatio: AspectRatio }>>([]);
   const [project, setProject] = useState<StudioProject | null>(null);
   const [artifacts, setArtifacts] = useState<MediaArtifactRecord[]>([]);
