@@ -1,7 +1,7 @@
 import express from 'express';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { db, listProjectArtifacts, readMediaBytes, saveMediaArtifact } from './db';
+import { db, ensureMediaBytes, hydrateMediaMetadataFromCloud, listProjectArtifacts, saveMediaArtifactAndSync } from './db';
 import { isCloudPersistenceActive } from './cloudStore';
 import { buildZipBuffer } from './zipBuilder';
 import {
@@ -308,7 +308,7 @@ app.post('/api/projects/:id/shots/:index/take', async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/shots/:index/upload', (req, res) => {
+app.post('/api/projects/:id/shots/:index/upload', async (req, res) => {
   try {
     const project = getProject(req.params.id);
     if (!project) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
@@ -326,7 +326,7 @@ app.post('/api/projects/:id/shots/:index/upload', (req, res) => {
     }
 
     const isVideo = mimeType === 'video/mp4';
-    const artifact = saveMediaArtifact({
+    const artifact = await saveMediaArtifactAndSync({
       projectId: project.id,
       kind: isVideo ? 'video' : 'image',
       title: `外部导入素材 (Google Flow) · 第 ${idx + 1} 镜 · ${String(filename || 'clip').slice(0, 40)}`,
@@ -404,7 +404,7 @@ app.post('/api/projects/:id/audio/score', async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/audio/score/upload', (req, res) => {
+app.post('/api/projects/:id/audio/score/upload', async (req, res) => {
   try {
     const project = getProject(req.params.id);
     if (!project) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
@@ -417,7 +417,7 @@ app.post('/api/projects/:id/audio/score/upload', (req, res) => {
     if (!bytes.length || bytes.length > 25 * 1024 * 1024) {
       return res.status(400).json({ error: 'AUDIO_SIZE_INVALID' });
     }
-    const artifact = saveMediaArtifact({
+    const artifact = await saveMediaArtifactAndSync({
       projectId: project.id,
       kind: 'audio',
       title: `自定义配乐 · ${String(filename || 'score.mp3').slice(0, 48)}`,
@@ -506,8 +506,8 @@ app.post('/api/projects/:id/runs/:runId/restore', (req, res) => {
 });
 
 // Media binary streaming (supports HTTP Range requests for HTML5 <video> & <audio> scrubbing!)
-app.get('/api/media/:id', (req, res) => {
-  const found = readMediaBytes(req.params.id);
+app.get('/api/media/:id', async (req, res) => {
+  const found = await ensureMediaBytes(req.params.id);
   if (!found) return res.status(404).json({ error: 'MEDIA_NOT_FOUND' });
 
   const { record, bytes } = found;
@@ -602,7 +602,7 @@ const port = Number(process.env.PORT || 8080);
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
 if (process.env.NODE_ENV !== 'test') {
-  Promise.all([hydrateModelsAndSkillsFromCloud(), hydrateProjectsFromCloud()])
+  Promise.all([hydrateModelsAndSkillsFromCloud(), hydrateProjectsFromCloud(), hydrateMediaMetadataFromCloud()])
     .catch((err) => console.warn('[CloudStore] Startup hydrate skipped:', err instanceof Error ? err.message : String(err)))
     .finally(() => {
       ensureSeedProject();

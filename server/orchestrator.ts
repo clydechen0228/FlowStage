@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { db, listProjectArtifacts, readMediaBytes, saveMediaArtifact } from './db';
+import { db, ensureMediaBytes, listProjectArtifacts, readMediaBytes, saveMediaArtifactAndSync } from './db';
 import { cloudReadCollection, cloudWriteDoc } from './cloudStore';
 import { readCreativeSkills } from './modelService';
 import { buildLyriaMusicPrompt } from '../shared/musicStyle';
@@ -672,7 +672,7 @@ export async function generateIngredientReferenceImage(
   });
 
   const dims = dimensionsForAspect(project.aspectRatio);
-  const artifact = saveMediaArtifact({
+  const artifact = await saveMediaArtifactAndSync({
     projectId,
     kind: 'image',
     title: `Ingredient 设定图 · ${ing.name}`,
@@ -996,7 +996,7 @@ export async function generateShotKeyframe(
   for (const ingId of shot.ingredientIds) {
     const ing = project.screenplay.ingredients.find((i) => i.id === ingId);
     if (ing?.artifactId) {
-      const media = readMediaBytes(ing.artifactId);
+      const media = await ensureMediaBytes(ing.artifactId);
       if (media) refImages.push({ bytes: media.bytes, mimeType: media.record.mimeType });
     }
   }
@@ -1024,7 +1024,7 @@ export async function generateShotKeyframe(
   });
 
   const dims = dimensionsForAspect(project.aspectRatio);
-  const artifact = saveMediaArtifact({
+  const artifact = await saveMediaArtifactAndSync({
     projectId,
     kind: 'image',
     title: `第 ${shotIndex + 1} 镜${slot === 'start' ? '首帧' : '尾帧'}关键帧`,
@@ -1117,8 +1117,8 @@ Return JSON {"program": AnimationProgram}.`,
     const veoPrompt =
       shot.artDirection?.veoFlowPrompt ||
       compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
-    const startMedia = shot.startFrameArtifactId ? readMediaBytes(shot.startFrameArtifactId) : null;
-    const endMedia = shot.endFrameArtifactId ? readMediaBytes(shot.endFrameArtifactId) : null;
+    const startMedia = shot.startFrameArtifactId ? await ensureMediaBytes(shot.startFrameArtifactId) : null;
+    const endMedia = shot.endFrameArtifactId ? await ensureMediaBytes(shot.endFrameArtifactId) : null;
 
     const liveVeo = await invokeVeoVideoOrNull({
       prompt: veoPrompt,
@@ -1134,15 +1134,16 @@ Return JSON {"program": AnimationProgram}.`,
       sourceMode = 'live_ai';
     } else {
       // Ensure start keyframe exists and animate with camera motion fallback
-      if (!shot.startFrameArtifactId) {
+      let kfMedia = shot.startFrameArtifactId ? await ensureMediaBytes(shot.startFrameArtifactId) : null;
+      if (!kfMedia) {
         const kf = await generateShotKeyframe(projectId, shotIndex, 'start');
         project = kf.project;
+        kfMedia = await ensureMediaBytes(project.storyboard[shotIndex].startFrameArtifactId!);
       }
       const activeShot = project.storyboard[shotIndex];
-      const kfMedia = readMediaBytes(activeShot.startFrameArtifactId!)!;
       mp4Bytes = await renderStillKeyframeToMp4({
-        imageBytes: kfMedia.bytes,
-        mimeType: kfMedia.record.mimeType,
+        imageBytes: kfMedia!.bytes,
+        mimeType: kfMedia!.record.mimeType,
         cameraMotion: activeShot.cameraMotion,
         durationSec: activeShot.durationSec,
         aspectRatio: project.aspectRatio,
@@ -1154,21 +1155,21 @@ Return JSON {"program": AnimationProgram}.`,
     }
   } else {
     // keyframes_video route: ensure start keyframe exists (using live Nano Banana / Imagen if configured!), then apply controlled FFmpeg cinema camera motion
-    if (!shot.startFrameArtifactId) {
+    let kfMedia = shot.startFrameArtifactId ? await ensureMediaBytes(shot.startFrameArtifactId) : null;
+    if (!kfMedia) {
       const kf = await generateShotKeyframe(projectId, shotIndex, 'start');
       project = kf.project;
       sourceMode = kf.sourceMode;
       usedModel = `${kf.model} + ffmpeg-${shot.cameraMotion}${shot.comicEffect && shot.comicEffect !== 'none' ? `+${shot.comicEffect}` : ''}`;
+      kfMedia = await ensureMediaBytes(project.storyboard[shotIndex].startFrameArtifactId!);
     } else {
-      const kfMedia = readMediaBytes(shot.startFrameArtifactId);
-      sourceMode = kfMedia?.record.sourceMode === 'live_ai' ? 'live_ai' : 'local_studio';
-      usedModel = `${kfMedia?.record.model || 'keyframe'} + ffmpeg-${shot.cameraMotion}${shot.comicEffect && shot.comicEffect !== 'none' ? `+${shot.comicEffect}` : ''}`;
+      sourceMode = kfMedia.record.sourceMode === 'live_ai' ? 'live_ai' : 'local_studio';
+      usedModel = `${kfMedia.record.model || 'keyframe'} + ffmpeg-${shot.cameraMotion}${shot.comicEffect && shot.comicEffect !== 'none' ? `+${shot.comicEffect}` : ''}`;
     }
     const activeShot = project.storyboard[shotIndex];
-    const kfMedia = readMediaBytes(activeShot.startFrameArtifactId!)!;
     mp4Bytes = await renderStillKeyframeToMp4({
-      imageBytes: kfMedia.bytes,
-      mimeType: kfMedia.record.mimeType,
+      imageBytes: kfMedia!.bytes,
+      mimeType: kfMedia!.record.mimeType,
       cameraMotion: activeShot.cameraMotion,
       durationSec: activeShot.durationSec,
       aspectRatio: project.aspectRatio,
@@ -1181,7 +1182,7 @@ Return JSON {"program": AnimationProgram}.`,
   const targetShot = refreshed.storyboard[shotIndex];
   const takeNum = targetShot.takes.length + 1;
 
-  const artifact = saveMediaArtifact({
+  const artifact = await saveMediaArtifactAndSync({
     projectId,
     kind: 'video',
     title: `第 ${shotIndex + 1} 镜 · Take #${takeNum} (${targetShot.productionRoute})`,
@@ -1276,7 +1277,10 @@ export async function startBatchProduction(
         if (!shot) continue;
 
         try {
-          if (generateKeyframesFirst && shot.productionRoute !== 'motion_svg' && !shot.startFrameArtifactId) {
+          const hasReadableKeyframe = shot.startFrameArtifactId
+            ? Boolean(await ensureMediaBytes(shot.startFrameArtifactId))
+            : false;
+          if (generateKeyframesFirst && shot.productionRoute !== 'motion_svg' && !hasReadableKeyframe) {
             pushLog('info', `第 ${idx + 1} 镜：正在生成首帧参考图…`);
             const kf = await generateShotKeyframe(projectId, idx, 'start');
             pushLog(
@@ -1373,7 +1377,7 @@ export async function generateProjectNarration(
     }
   }
 
-  const artifact = saveMediaArtifact({
+  const artifact = await saveMediaArtifactAndSync({
     projectId,
     kind: 'audio',
     title: `整片连续旁白 (${project.audio.voiceId} · ${Math.round(durationSec)}s)`,
@@ -1453,7 +1457,7 @@ export async function generateProjectScore(projectId: string): Promise<{
     preferProcedural: project.audio.musicMode === 'procedural',
   });
 
-  const artifact = saveMediaArtifact({
+  const artifact = await saveMediaArtifactAndSync({
     projectId,
     kind: 'audio',
     title: `原创${vocalMode === 'song' ? '中文歌曲' : '电影配乐'} (${styleId} · ${res.durationSec}s)`,
@@ -1537,29 +1541,43 @@ export async function composeProjectMasterVideo(
   if (!project) throw new Error('PROJECT_NOT_FOUND');
   if (!project.storyboard.length) throw new Error('STORYBOARD_EMPTY');
 
-  // Auto-produce any missing or ephemeral-evicted shot visuals, score, or narration (self-heals after Cloud Run restarts!)
+  // Restore from cloud or auto-produce missing shot visuals, score, and narration
   if (options.autoPrepareMissing !== false) {
+    const missingShotIndices: number[] = [];
     for (let i = 0; i < project.storyboard.length; i++) {
       const s = project.storyboard[i];
       const existingId = s.activeTakeArtifactId || s.startFrameArtifactId;
-      const readable = existingId ? Boolean(readMediaBytes(existingId)) : false;
+      const readable = existingId ? Boolean(await ensureMediaBytes(existingId)) : false;
       if (!existingId || !readable) {
         if (!readable && existingId) {
           s.activeTakeArtifactId = undefined;
           s.startFrameArtifactId = undefined;
-          saveProject(project);
         }
-        const res = await generateShotVideoTake(projectId, i);
-        project = res.project;
+        missingShotIndices.push(i);
       }
     }
-    if (!project.audio.musicArtifactId || !readMediaBytes(project.audio.musicArtifactId)) {
+
+    if (missingShotIndices.length > 1) {
+      saveProject(project);
+      const listStr = missingShotIndices.map((i) => `第 ${i + 1} 镜`).join('、');
+      throw new Error(
+        `以下镜头尚未生成或为升级前的临时缓存素材（${listStr}）。为避免单次合成等待超时，请先在「03 · 导演工坊」点击【一键批量生产（后台队列）】生成分镜素材（新素材现已开启 Firestore 云端永久存储，重启发版不再丢失），完成后再回来一键合成成片！`,
+      );
+    }
+
+    if (missingShotIndices.length === 1) {
+      saveProject(project);
+      const res = await generateShotVideoTake(projectId, missingShotIndices[0]);
+      project = res.project;
+    }
+
+    if (!project.audio.musicArtifactId || !(await ensureMediaBytes(project.audio.musicArtifactId))) {
       const m = await generateProjectScore(projectId);
       project = m.project;
     }
     if (
       project.audio.narrationMixMode !== 'video_first' &&
-      (!project.audio.narrationArtifactId || !readMediaBytes(project.audio.narrationArtifactId))
+      (!project.audio.narrationArtifactId || !(await ensureMediaBytes(project.audio.narrationArtifactId)))
     ) {
       const n = await generateProjectNarration(projectId, false);
       project = n.project;
@@ -1573,13 +1591,13 @@ export async function composeProjectMasterVideo(
     const shot = project.storyboard[i];
     const mediaId = shot.activeTakeArtifactId || shot.startFrameArtifactId;
     if (!mediaId) throw new Error(`SHOT_MEDIA_MISSING:${i + 1}`);
-    const media = readMediaBytes(mediaId);
+    const media = await ensureMediaBytes(mediaId);
     if (!media) throw new Error(`SHOT_ARTIFACT_UNREADABLE:${i + 1}`);
     materials.push({ bytes: media.bytes, mimeType: media.record.mimeType, artifactId: mediaId });
   }
 
-  const narrationMedia = project.audio.narrationArtifactId ? readMediaBytes(project.audio.narrationArtifactId) : null;
-  const bgmMedia = project.audio.musicArtifactId ? readMediaBytes(project.audio.musicArtifactId) : null;
+  const narrationMedia = project.audio.narrationArtifactId ? await ensureMediaBytes(project.audio.narrationArtifactId) : null;
+  const bgmMedia = project.audio.musicArtifactId ? await ensureMediaBytes(project.audio.musicArtifactId) : null;
   const srtText = project.audio.srtSubtitles || buildSrtFromStoryboardShots(project.storyboard);
 
   const rendered = await composeMasterTimelineMp4({
@@ -1600,7 +1618,7 @@ export async function composeProjectMasterVideo(
 
   const dims = dimensionsForAspect(project.aspectRatio);
   const revision = (project.runs[0]?.revision || 0) + 1;
-  const masterArtifact = saveMediaArtifact({
+  const masterArtifact = await saveMediaArtifactAndSync({
     projectId,
     kind: 'video',
     title: `${project.title} · 成片母版 v${revision} (${project.aspectRatio})`,

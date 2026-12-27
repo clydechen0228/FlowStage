@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { MediaArtifactRecord } from '../shared/studioTypes';
+import { cloudListMediaMetadata, cloudReadMediaArtifact, cloudSaveMediaArtifact } from './cloudStore';
 
 const DATA_ROOT = path.resolve(
   process.env.FLOWSTAGE_DATA_DIR ||
@@ -224,3 +225,134 @@ export function listProjectArtifacts(projectId: string): MediaArtifactRecord[] {
     .all(projectId) as any[];
   return rows.map(mapArtifactRow);
 }
+
+function upsertMediaMetadataRow(record: MediaArtifactRecord): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO media_artifacts
+      (id, project_id, kind, title, mime_type, byte_size, sha256, filename, duration_sec, width, height, source_mode, model, metadata, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    record.id,
+    record.projectId,
+    record.kind,
+    record.title,
+    record.mimeType,
+    record.byteSize,
+    record.sha256,
+    record.filename,
+    record.durationSec ?? null,
+    record.width ?? null,
+    record.height ?? null,
+    record.sourceMode,
+    record.model ?? null,
+    record.metadata ? JSON.stringify(record.metadata) : null,
+    record.createdAt,
+  );
+}
+
+/**
+ * Save media locally (SQLite + disk) AND permanently sync its binary chunks to Firestore
+ * so all generated shots, audio, and master renders survive Cloud Run restarts & deploys.
+ */
+export async function saveMediaArtifactAndSync(input: {
+  projectId: string;
+  kind: MediaArtifactRecord['kind'];
+  title: string;
+  mimeType: string;
+  bytes: Buffer;
+  durationSec?: number | null;
+  width?: number | null;
+  height?: number | null;
+  sourceMode: MediaArtifactRecord['sourceMode'];
+  model?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<MediaArtifactRecord> {
+  const record = saveMediaArtifact(input);
+  await cloudSaveMediaArtifact(record, input.bytes);
+  return record;
+}
+
+const inflightCloudMediaReads = new Map<
+  string,
+  Promise<{ record: MediaArtifactRecord; bytes: Buffer; filePath: string } | null>
+>();
+
+/**
+ * Read media bytes from local cache first; on miss (e.g. after Cloud Run revision rollout),
+ * transparently restore the full binary from Firestore and cache it locally for instant replay.
+ */
+export async function ensureMediaBytes(
+  id: string,
+): Promise<{ record: MediaArtifactRecord; bytes: Buffer; filePath: string } | null> {
+  const local = readMediaBytes(id);
+  if (local) return local;
+
+  const existing = inflightCloudMediaReads.get(id);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    try {
+      const cloud = await cloudReadMediaArtifact(id);
+      if (!cloud) return null;
+      const record: MediaArtifactRecord = {
+        id: cloud.record.id,
+        projectId: cloud.record.projectId,
+        kind: cloud.record.kind as MediaArtifactRecord['kind'],
+        title: cloud.record.title,
+        mimeType: cloud.record.mimeType,
+        byteSize: cloud.record.byteSize,
+        sha256: cloud.record.sha256,
+        filename: cloud.record.filename,
+        durationSec: cloud.record.durationSec,
+        width: cloud.record.width,
+        height: cloud.record.height,
+        sourceMode: cloud.record.sourceMode as MediaArtifactRecord['sourceMode'],
+        model: cloud.record.model,
+        metadata: cloud.record.metadata,
+        createdAt: cloud.record.createdAt,
+      };
+      const filePath = path.join(MEDIA_DIR, path.basename(record.filename));
+      writeFileSync(filePath, cloud.bytes);
+      upsertMediaMetadataRow(record);
+      return { record, bytes: cloud.bytes, filePath };
+    } finally {
+      inflightCloudMediaReads.delete(id);
+    }
+  })();
+
+  inflightCloudMediaReads.set(id, promise);
+  return promise;
+}
+
+/**
+ * Hydrate media_artifacts metadata rows from Firestore on server boot so project artifact
+ * lists immediately reflect all persisted media even before individual binaries are streamed.
+ */
+export async function hydrateMediaMetadataFromCloud(): Promise<void> {
+  const items = await cloudListMediaMetadata();
+  if (!items.length) return;
+  for (const item of items) {
+    const existing = getMediaArtifact(item.id);
+    if (!existing) {
+      upsertMediaMetadataRow({
+        id: item.id,
+        projectId: item.projectId,
+        kind: item.kind as MediaArtifactRecord['kind'],
+        title: item.title,
+        mimeType: item.mimeType,
+        byteSize: item.byteSize,
+        sha256: item.sha256,
+        filename: item.filename,
+        durationSec: item.durationSec,
+        width: item.width,
+        height: item.height,
+        sourceMode: item.sourceMode as MediaArtifactRecord['sourceMode'],
+        model: item.model,
+        metadata: item.metadata,
+        createdAt: item.createdAt,
+      });
+    }
+  }
+  console.log(`[CloudStore] Hydrated ${items.length} media artifact metadata records from Firestore.`);
+}
+
