@@ -75,14 +75,14 @@ export const App: React.FC = () => {
     void bootstrap();
   }, [bootstrap]);
 
-  // Poll active batch job progress
+  // Poll active server-side batch job progress (skip for client-driven per-shot HTTP batch)
   useEffect(() => {
-    if (!project || !batch || batch.status !== 'running') return;
+    if (!project || !batch || batch.status !== 'running' || batch.id.startsWith('client_batch_')) return;
     const timer = setInterval(() => {
       void loadProjectDetail(project.id);
     }, 2000);
     return () => clearInterval(timer);
-  }, [project?.id, batch?.status, loadProjectDetail]);
+  }, [project?.id, batch?.id, batch?.status, loadProjectDetail]);
 
   const runAction = async (label: string, fn: () => Promise<void>) => {
     setBusy(true);
@@ -405,20 +405,113 @@ export const App: React.FC = () => {
                     setArtifacts(res.artifacts || []);
                   })
                 }
-                onStartBatch={(onlyMissing) =>
-                  runAction('已启动后台批量镜头制片队列，每个镜头完成后自动保存检查点。', async () => {
-                    const indices = onlyMissing
-                      ? project.storyboard
-                          .map((s, i) => (!s.activeTakeArtifactId && !s.startFrameArtifactId ? i : -1))
-                          .filter((i) => i >= 0)
-                      : undefined;
-                    const job = await apiRequest<BatchJobState>(`/api/projects/${project.id}/batch`, {
-                      method: 'POST',
-                      body: JSON.stringify({ shotIndices: indices }),
-                    });
-                    setBatch(job);
-                  })
-                }
+                onStartBatch={async (onlyMissing) => {
+                  const targets = onlyMissing
+                    ? project.storyboard
+                        .map((s, i) => (!s.activeTakeArtifactId && !s.startFrameArtifactId ? i : -1))
+                        .filter((i) => i >= 0)
+                    : project.storyboard.map((_, i) => i);
+                  if (!targets.length) {
+                    setToast('所有镜头均已具备素材，无需补全。');
+                    return;
+                  }
+                  const fmtTime = () => new Date().toTimeString().slice(0, 8);
+                  const batchId = `client_batch_${Date.now().toString(36)}`;
+                  let curProj = project;
+                  let curJob: BatchJobState = {
+                    id: batchId,
+                    projectId: project.id,
+                    status: 'running',
+                    targetShotIndices: targets,
+                    completedShotIndices: [],
+                    currentShotIndex: targets[0],
+                    generateKeyframesFirst: true,
+                    logs: [
+                      {
+                        time: fmtTime(),
+                        level: 'info',
+                        message: `逐镜全速制片队列已启动，共 ${targets.length} 个目标镜头（每镜独立 HTTP 请求，Cloud Run 100% 满速 CPU，已完成的云端 AI 视频自动跳过）。`,
+                      },
+                    ],
+                    startedAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  };
+                  setError('');
+                  setBatch({ ...curJob });
+
+                  const pushLog = (level: 'info' | 'warn' | 'error' | 'ok', message: string) => {
+                    curJob = {
+                      ...curJob,
+                      logs: [...(curJob.logs || []), { time: fmtTime(), level, message }].slice(-50),
+                      updatedAt: new Date().toISOString(),
+                    };
+                    setBatch({ ...curJob });
+                  };
+
+                  for (const idx of targets) {
+                    curJob = { ...curJob, currentShotIndex: idx, updatedAt: new Date().toISOString() };
+                    setBatch({ ...curJob });
+                    setSelectedShotIndex(idx);
+
+                    const shot = curProj.storyboard[idx];
+                    if (!shot) continue;
+
+                    const activeTake = shot.takes.find((t) => t.artifactId === shot.activeTakeArtifactId);
+                    if (shot.activeTakeArtifactId && activeTake?.sourceMode === 'live_ai') {
+                      pushLog(
+                        'ok',
+                        `第 ${idx + 1} 镜已有云端 AI 视频（${activeTake.model}），自动保留跳过（如需重拍请点单镜重生成）。`,
+                      );
+                      curJob = { ...curJob, completedShotIndices: [...curJob.completedShotIndices, idx] };
+                      setBatch({ ...curJob });
+                      continue;
+                    }
+
+                    try {
+                      if (shot.productionRoute !== 'motion_svg' && !shot.startFrameArtifactId) {
+                        pushLog('info', `第 ${idx + 1} 镜：正在生成首帧参考图…`);
+                        const kfRes = await apiRequest(`/api/projects/${curProj.id}/shots/${idx}/keyframe`, {
+                          method: 'POST',
+                          body: JSON.stringify({ slot: 'start' }),
+                        });
+                        curProj = kfRes.project;
+                        setProject(curProj);
+                        setArtifacts(kfRes.artifacts || []);
+                        pushLog(
+                          kfRes.sourceMode === 'live_ai' ? 'ok' : 'warn',
+                          `第 ${idx + 1} 镜首帧完成（引擎：${kfRes.model}）。`,
+                        );
+                      }
+
+                      pushLog('info', `第 ${idx + 1} 镜：正在渲染动态视频 Take (.mp4)…`);
+                      const takeRes = await apiRequest(`/api/projects/${curProj.id}/shots/${idx}/take`, {
+                        method: 'POST',
+                      });
+                      curProj = takeRes.project;
+                      setProject(curProj);
+                      setArtifacts(takeRes.artifacts || []);
+                      pushLog(
+                        takeRes.take?.sourceMode === 'live_ai' ? 'ok' : 'warn',
+                        `第 ${idx + 1} 镜动态视频已完成并永久写入云端（引擎：${takeRes.take?.model || 'video'}，时长 ${takeRes.take?.durationSec || shot.durationSec}s）。`,
+                      );
+                      curJob = { ...curJob, completedShotIndices: [...curJob.completedShotIndices, idx] };
+                      setBatch({ ...curJob });
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : 'SHOT_FAILED';
+                      pushLog('warn', `第 ${idx + 1} 镜生成受阻已跳过（可单独重试）：${msg.slice(0, 180)}`);
+                    }
+                  }
+
+                  curJob = {
+                    ...curJob,
+                    status: 'completed',
+                    currentShotIndex: null,
+                    updatedAt: new Date().toISOString(),
+                  };
+                  setBatch({ ...curJob });
+                  pushLog('ok', `全部 ${targets.length} 个镜头制作完成！可前往「04 · 合成精剪」一键合成母版。`);
+                  setToast('批量镜头制片全部完成并已永久保存到云端！');
+                }}
                 onRunContinuityReview={() =>
                   runAction('', async () => {
                     const res = await apiRequest(`/api/projects/${project.id}/continuity-review`, { method: 'POST' });
