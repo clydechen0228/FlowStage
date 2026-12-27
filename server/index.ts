@@ -1,8 +1,9 @@
 import express from 'express';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { db, listProjectArtifacts, readMediaBytes, saveMediaArtifact } from './db';
 import { isCloudPersistenceActive } from './cloudStore';
+import { buildZipBuffer } from './zipBuilder';
 import {
   checkProfileConnection,
   clearProfileCredential,
@@ -46,11 +47,18 @@ import { getAutoPilotRun, listAutoPilotRuns, startAutoPilotRun } from './agentDi
 
 export const app = express();
 app.use(express.json({ limit: '35mb' }));
-app.use((req, _res, next) => {
+app.use((req, res, next) => {
+  const origin = String(req.headers.origin || '');
+  if (origin.startsWith('chrome-extension://')) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+  }
   if (req.url.startsWith('/api/')) {
     console.log(`[API] ${req.method} ${req.url}`);
   }
-  next();
+  return next();
 });
 
 // Health & capabilities
@@ -378,6 +386,43 @@ app.get('/api/projects/:id/google-flow-pack', (req, res) => {
     res.json(pack);
   } catch (err) {
     res.status(404).json({ error: err instanceof Error ? err.message : 'FLOW_PACK_FAILED' });
+  }
+});
+
+app.get('/api/flow-bridge/extension.zip', (req, res) => {
+  try {
+    const extDir = path.resolve(process.cwd(), 'chrome-extension');
+    const files = ['manifest.json', 'content.js', 'popup.html', 'popup.css', 'popup.js', 'README.md'];
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const liveOrigin = hostHeader ? `${proto}://${hostHeader}` : 'https://flowstage-104099020909.us-west1.run.app';
+
+    const entries = files
+      .filter((name) => existsSync(path.join(extDir, name)))
+      .map((name) => {
+        let data = readFileSync(path.join(extDir, name));
+        if (name === 'popup.js') {
+          const patched = data
+            .toString('utf8')
+            .replace(
+              /const DEFAULT_STUDIO_URL = '[^']+';/,
+              `const DEFAULT_STUDIO_URL = '${liveOrigin.replace(/'/g, '')}';`,
+            );
+          data = Buffer.from(patched, 'utf8');
+        }
+        return { name: `flowstage-google-flow-bridge/${name}`, data };
+      });
+
+    if (!entries.length) {
+      return res.status(404).json({ error: 'EXTENSION_FILES_NOT_FOUND' });
+    }
+    const zip = buildZipBuffer(entries);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="flowstage-google-flow-bridge.zip"');
+    res.setHeader('Content-Length', String(zip.length));
+    return res.send(zip);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'EXTENSION_ZIP_FAILED' });
   }
 });
 

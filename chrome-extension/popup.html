@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FlowStage ↔ Google Flow Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="mark">FS</span>
+        <div>
+          <h1>FlowStage Bridge</h1>
+          <p>Google Flow 提示词同步 &amp; MP4 回传助手</p>
+        </div>
+      </div>
+      <a class="link-btn" href="https://flow.google.com" target="_blank" rel="noreferrer">打开 Flow ↗</a>
+    </header>
+
+    <section class="card">
+      <label class="label">
+        FlowStage 工作室地址
+        <div class="row">
+          <input id="studioUrl" type="url" placeholder="https://flowstage-104099020909.us-west1.run.app" />
+          <button id="btnConnect" class="btn primary">同步</button>
+        </div>
+      </label>
+
+      <label class="label">
+        当前影片项目
+        <select id="projectSelect"></select>
+      </label>
+
+      <div id="statusBar" class="status">正在连接 FlowStage…</div>
+    </section>
+
+    <section id="ingredientsBox" class="card hidden">
+      <div class="sec-title">Flow Ingredients 角色与场景设定</div>
+      <div id="ingredientsList" class="pill-wrap"></div>
+    </section>
+
+    <section class="card">
+      <div class="sec-title">分镜清单（点击填入 flow.google.com，生成后可一键回传 MP4）</div>
+      <div id="shotsList" class="shots"></div>
+    </section>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

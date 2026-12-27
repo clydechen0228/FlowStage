@@ -93,6 +93,16 @@ describe('FlowStage Express HTTP API Routes', () => {
     expect(probeBody.ok).toBe(true);
     expect(probeBody.serverName).toBe('flowstage-genmedia-mcp');
     expect(probeBody.tools.length).toBe(11);
+
+    // Test Chrome extension ZIP bundle download & chrome-extension CORS header
+    const zipRes = await fetch(`${baseUrl}/api/flow-bridge/extension.zip`, {
+      headers: { Origin: 'chrome-extension://abcdefghijklmnop' },
+    });
+    expect(zipRes.status).toBe(200);
+    expect(zipRes.headers.get('content-type')).toBe('application/zip');
+    expect(zipRes.headers.get('access-control-allow-origin')).toBe('chrome-extension://abcdefghijklmnop');
+    const zipBytes = Buffer.from(await zipRes.arrayBuffer());
+    expect(zipBytes.subarray(0, 4).toString('hex')).toBe('504b0304');
   });
 
   it('executes AI Director Auto-Pilot Agent end-to-end via MCP tools and produces a master MP4', async () => {

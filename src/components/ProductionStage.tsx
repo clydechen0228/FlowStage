@@ -3,12 +3,14 @@ import {
   ArrowRight,
   CheckCircle2,
   Download,
+  ExternalLink,
   Film,
   Headphones,
   Image as ImageIcon,
   Layers,
   Music,
   Play,
+  Puzzle,
   ShieldCheck,
   Upload,
   Video,
@@ -62,6 +64,8 @@ export const ProductionStage: React.FC<{
   onNextStage,
 }) => {
   const [autoFitTts, setAutoFitTts] = useState(false);
+  const [draggingFile, setDraggingFile] = useState(false);
+  const [flowCopyTip, setFlowCopyTip] = useState('');
   const safeIdx = Math.min(Math.max(0, selectedShotIndex), Math.max(0, project.storyboard.length - 1));
   const shot = project.storyboard[safeIdx];
   const readyShots = project.storyboard.filter((s) => Boolean(s.activeTakeArtifactId || s.startFrameArtifactId)).length;
@@ -70,6 +74,34 @@ export const ProductionStage: React.FC<{
     batch && batch.targetShotIndices.length
       ? Math.round((batch.completedShotIndices.length / batch.targetShotIndices.length) * 100)
       : 0;
+
+  const handleUploadFile = async (file: File) => {
+    if (!['video/mp4', 'image/png', 'image/jpeg'].includes(file.type)) {
+      setFlowCopyTip('仅支持拖入 MP4 视频或 PNG/JPG 图片。');
+      return;
+    }
+    const dataBase64 = await fileToBase64(file);
+    await onUploadShotMedia(safeIdx, {
+      dataBase64,
+      mimeType: file.type,
+      filename: file.name,
+    });
+    setFlowCopyTip(`已将 ${file.name} 绑定至第 ${safeIdx + 1} 镜！`);
+  };
+
+  const handleCopyAndOpenGoogleFlow = async () => {
+    if (!shot) return;
+    const camLabel = CAMERA_CONTROLS.find((c) => c.id === shot.cameraMotion)?.label || shot.cameraMotion;
+    const prompt = (shot.artDirection?.veoFlowPrompt || shot.visualScene || '').trim();
+    const compiled = `${prompt}\n[Shot ${safeIdx + 1} · ${project.aspectRatio} · ${shot.durationSec}s · Camera: ${camLabel}]`;
+    try {
+      await navigator.clipboard.writeText(compiled);
+      setFlowCopyTip(`已复制第 ${safeIdx + 1} 镜 Veo 提示词，正在打开 flow.google.com（生成后直接把 MP4 拖到上方画面即可回传）。`);
+    } catch {
+      setFlowCopyTip('正在打开 flow.google.com，可手动复制下方提示词粘贴使用。');
+    }
+    window.open('https://flow.google.com', '_blank', 'noopener,noreferrer');
+  };
 
   const updateShotField = (patch: Partial<typeof shot>) => {
     if (!shot) return;
@@ -135,6 +167,16 @@ export const ProductionStage: React.FC<{
             >
               <Download size={14} />
               导出 Google Flow 协同包
+            </a>
+            <a
+              id="link-download-chrome-bridge"
+              className="btn btn-secondary"
+              href="/api/flow-bridge/extension.zip"
+              download="flowstage-google-flow-bridge.zip"
+              title="解压后在 chrome://extensions 加载，即可在 flow.google.com 网页旁一键填入提示词并回传 MP4"
+            >
+              <Puzzle size={14} />
+              下载 Chrome 联动插件 (.zip)
             </a>
             <button id="btn-goto-compositor" type="button" className="btn btn-secondary" onClick={onNextStage}>
               进入 04 · 合成精剪
@@ -211,15 +253,33 @@ export const ProductionStage: React.FC<{
                 </select>
               </div>
 
-              {/* Active Visual Preview */}
-              <div className={`monitor-frame ${project.aspectRatio === '16:9' ? 'monitor-16-9' : 'monitor-9-16'}`}>
+              {/* Active Visual Preview (supports Drag & Drop MP4/PNG/JPG from Google Flow!) */}
+              <div
+                className={`monitor-frame ${project.aspectRatio === '16:9' ? 'monitor-16-9' : 'monitor-9-16'}`}
+                style={
+                  draggingFile
+                    ? { outline: '2px dashed var(--accent-amber)', outlineOffset: -4, background: 'rgba(245, 158, 11, 0.08)' }
+                    : undefined
+                }
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDraggingFile(true);
+                }}
+                onDragLeave={() => setDraggingFile(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDraggingFile(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) void handleUploadFile(file);
+                }}
+              >
                 {shot.activeTakeArtifactId ? (
                   <video key={shot.activeTakeArtifactId} src={`/api/media/${shot.activeTakeArtifactId}`} controls playsInline />
                 ) : shot.startFrameArtifactId ? (
                   <img src={`/api/media/${shot.startFrameArtifactId}`} alt={`Shot ${safeIdx + 1} start frame`} />
                 ) : (
                   <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
-                    尚未生成本镜动态画面。点击下方「生成首帧」或「制作本镜动态 Take」即可立即渲染。
+                    尚未生成本镜动态画面。点击下方「制作本镜动态 Take」自动生成，或直接把从 <code>flow.google.com</code> 下载的 MP4 拖到这里。
                   </div>
                 )}
               </div>
@@ -259,6 +319,15 @@ export const ProductionStage: React.FC<{
                     </button>
                   </>
                 )}
+                <button
+                  id="btn-open-google-flow-shot"
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleCopyAndOpenGoogleFlow()}
+                >
+                  <ExternalLink size={14} />
+                  复制提示词并打开 Google Flow
+                </button>
                 <label className="btn btn-ghost" style={{ cursor: 'pointer' }}>
                   <Upload size={14} />
                   导入 Flow 视频/图片
@@ -269,17 +338,19 @@ export const ProductionStage: React.FC<{
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (!file) return;
-                      const dataBase64 = await fileToBase64(file);
-                      await onUploadShotMedia(safeIdx, {
-                        dataBase64,
-                        mimeType: file.type,
-                        filename: file.name,
-                      });
+                      await handleUploadFile(file);
                       e.target.value = '';
                     }}
                   />
                 </label>
               </div>
+
+              {flowCopyTip && (
+                <div className="banner banner-ok" role="status" style={{ fontSize: 12 }}>
+                  <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
+                  <span>{flowCopyTip}</span>
+                </div>
+              )}
 
               {/* Keyframe Thumbnails if present */}
               {(shot.startFrameArtifactId || shot.endFrameArtifactId) && (
