@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Resvg } from '@resvg/resvg-js';
 import { SEGMENT_CACHE_DIR } from './db';
+import { FFMPEG_BIN, FFPROBE_BIN } from './ffmpegBin';
 import {
   programDimensions,
   renderProgramFrameToSvg,
@@ -170,7 +171,7 @@ export function renderStudioConceptPlatePng(opts: {
 
 export async function probeMediaDuration(filePath: string): Promise<number> {
   const { stdout } = await execFileAsync(
-    'ffprobe',
+    FFPROBE_BIN,
     ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nokey=1:noprint_wrappers=1', filePath],
     { timeout: 20000, maxBuffer: 4096 },
   );
@@ -191,7 +192,7 @@ export async function renderAnimationProgramToMp4(
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const ff = spawn('ffmpeg', [
+      const ff = spawn(FFMPEG_BIN, [
         '-hide_banner',
         '-loglevel',
         'error',
@@ -321,7 +322,7 @@ export async function renderStillKeyframeToMp4(input: {
     await writeFile(src, input.imageBytes);
     const vf = buildImageCameraFilter(input.cameraMotion, input.durationSec, dims);
     await execFileAsync(
-      'ffmpeg',
+      FFMPEG_BIN,
       [
         '-hide_banner',
         '-loglevel',
@@ -454,7 +455,7 @@ export async function synthesizeProceduralScoreMp3(mood: MusicMoodId, durationSe
     const mp3Path = path.join(work, 'score.mp3');
     await writeFile(wavPath, wav);
     await execFileAsync(
-      'ffmpeg',
+      FFMPEG_BIN,
       ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', wavPath, '-ac', '2', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '160k', '-y', mp3Path],
       { timeout: 30000 },
     );
@@ -565,7 +566,7 @@ export async function synthesizeGuideNarrationMp3(shots: StoryboardShot[]): Prom
     const mp3Path = path.join(work, 'guide.mp3');
     await writeFile(wavPath, wav);
     await execFileAsync(
-      'ffmpeg',
+      FFMPEG_BIN,
       ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', wavPath, '-ac', '2', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '128k', '-y', mp3Path],
       { timeout: 30000 },
     );
@@ -673,7 +674,7 @@ export async function composeMasterTimelineMp4(input: {
       }
 
       await execFileAsync(
-        'ffmpeg',
+        FFMPEG_BIN,
         [
           '-hide_banner',
           '-loglevel',
@@ -733,7 +734,7 @@ export async function composeMasterTimelineMp4(input: {
         offset += durations[i];
       }
       await execFileAsync(
-        'ffmpeg',
+        FFMPEG_BIN,
         [
           '-hide_banner',
           '-loglevel',
@@ -766,7 +767,7 @@ export async function composeMasterTimelineMp4(input: {
       const listFile = path.join(work, 'concat.txt');
       await writeFile(listFile, segments.map((f) => `file '${f}'`).join('\n'));
       await execFileAsync(
-        'ffmpeg',
+        FFMPEG_BIN,
         ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-y', visualPath],
         { timeout: 120000 },
       );
@@ -787,7 +788,7 @@ export async function composeMasterTimelineMp4(input: {
     const silenceFile = path.join(work, 'silence.wav');
     if (!voiceFile && !bgmFile) {
       await execFileAsync(
-        'ffmpeg',
+        FFMPEG_BIN,
         ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', String(plannedTotal), '-y', silenceFile],
         { timeout: 30000 },
       );
@@ -840,7 +841,7 @@ export async function composeMasterTimelineMp4(input: {
     }
 
     args.push('-c:a', 'aac', '-b:a', '160k', '-t', String(plannedTotal), '-movflags', '+faststart', '-y', finalPath);
-    await execFileAsync('ffmpeg', args, { timeout: 300000, maxBuffer: 16384 });
+    await execFileAsync(FFMPEG_BIN, args, { timeout: 300000, maxBuffer: 16384 });
 
     const actualDuration = await probeMediaDuration(finalPath);
     const bytes = await readFile(finalPath);

@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
+import { FFMPEG_BIN } from './ffmpegBin';
 import {
   getSelectedProfile,
   readModelConfiguration,
@@ -465,7 +466,7 @@ export async function invokeTtsOrNull(input: {
         const pcmPath = path.join(work, 'raw.pcm');
         await writeFile(pcmPath, Buffer.from(inline.data, 'base64'));
         await execFileAsync(
-          'ffmpeg',
+          FFMPEG_BIN,
           ['-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', pcmPath, '-c:a', 'libmp3lame', '-b:a', '160k', '-y', mp3File],
           { timeout: 30000 },
         );
@@ -521,7 +522,7 @@ export async function invokeMusicGeneration(input: {
           const out = path.join(work, 'lyria.mp3');
           await writeFile(src, Buffer.from(b64, 'base64'));
           await execFileAsync(
-            'ffmpeg',
+            FFMPEG_BIN,
             ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', src, '-c:a', 'libmp3lame', '-b:a', '192k', '-y', out],
             { timeout: 30000 },
           );

@@ -1,10 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { MediaArtifactRecord } from '../shared/studioTypes';
 
-const DATA_ROOT = path.resolve(process.env.FLOWSTAGE_DATA_DIR || path.join(process.cwd(), 'data'));
+const DATA_ROOT = path.resolve(
+  process.env.FLOWSTAGE_DATA_DIR ||
+    (process.env.K_SERVICE ? path.join(os.tmpdir(), 'flowstage-data') : path.join(process.cwd(), 'data')),
+);
 export const MEDIA_DIR = path.join(DATA_ROOT, 'media');
 export const SEGMENT_CACHE_DIR = path.join(DATA_ROOT, 'segment-cache');
 

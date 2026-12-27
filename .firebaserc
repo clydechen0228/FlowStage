@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "rising-micron-p8spf",
+    "production": "rising-micron-p8spf"
+  }
+}
