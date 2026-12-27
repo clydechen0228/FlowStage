@@ -410,7 +410,7 @@ export function modelCredentialMeta(p: ModelProfile) {
 
 export function saveProfileCredential(
   profileId: string,
-  input: { apiKey?: string; clearKey?: boolean; baseUrl?: string },
+  input: { apiKey?: string; clearKey?: boolean; baseUrl?: string; syncAllAiStudio?: boolean },
 ) {
   if (!profileId || profileId.length > 80) throw new Error('INVALID_MODEL_PROFILE');
   const existing = db.prepare('SELECT * FROM model_provider_secrets WHERE profile_id = ?').get(profileId) as any;
@@ -433,7 +433,7 @@ export function saveProfileCredential(
   }
 
   const now = new Date().toISOString();
-  db.prepare(
+  const upsertStmt = db.prepare(
     `INSERT INTO model_provider_secrets (profile_id, api_key_enc, api_key_mask, base_url, source, updated_at)
      VALUES (?, ?, ?, ?, 'online', ?)
      ON CONFLICT(profile_id) DO UPDATE SET
@@ -442,7 +442,19 @@ export function saveProfileCredential(
        base_url = excluded.base_url,
        source = 'online',
        updated_at = excluded.updated_at`,
-  ).run(profileId, nextKeyEnc, nextKeyMask, nextBaseUrl, now);
+  );
+  upsertStmt.run(profileId, nextKeyEnc, nextKeyMask, nextBaseUrl, now);
+
+  let syncedCount = 1;
+  if (input.syncAllAiStudio && nextKeyEnc) {
+    const { configuration } = readModelConfiguration();
+    const targetProfiles = configuration.profiles.filter((p) => isAiStudioProvider(p.provider) && p.id !== profileId);
+    for (const target of targetProfiles) {
+      const prevRow = db.prepare('SELECT base_url FROM model_provider_secrets WHERE profile_id = ?').get(target.id) as any;
+      upsertStmt.run(target.id, nextKeyEnc, nextKeyMask, nextBaseUrl || prevRow?.base_url || '', now);
+      syncedCount += 1;
+    }
+  }
 
   refreshCredentialsCache();
   const allSecrets = db.prepare('SELECT profile_id, api_key_enc, api_key_mask, base_url, source, updated_at FROM model_provider_secrets').all();
@@ -452,6 +464,7 @@ export function saveProfileCredential(
     keyConfigured: Boolean(nextKeyEnc),
     keyMask: nextKeyMask,
     baseUrl: nextBaseUrl,
+    syncedCount,
     source: 'online' as const,
   };
 }

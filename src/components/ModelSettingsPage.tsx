@@ -175,11 +175,14 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
     }
   };
 
+  const [credSyncAllAiStudio, setCredSyncAllAiStudio] = useState(true);
+
   const openCredDrawer = (p: ModelProfile) => {
     const av = availability[p.id] || {};
     setCredOpenId(p.id);
     setCredApiKey('');
     setCredBaseUrl(av.baseUrl || '');
+    setCredSyncAllAiStudio(!isVertexProvider(p.provider) && !isOpenAiCompatProvider(p.provider));
     setError('');
   };
 
@@ -187,18 +190,24 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
     setBusy(true);
     setError('');
     try {
-      await apiRequest(`/api/model-config/${encodeURIComponent(p.id)}/credentials`, {
+      const isAiStudio = !isVertexProvider(p.provider) && !isOpenAiCompatProvider(p.provider);
+      const saved = await apiRequest(`/api/model-config/${encodeURIComponent(p.id)}/credentials`, {
         method: 'PUT',
         body: JSON.stringify({
           ...(credApiKey.trim() ? { apiKey: credApiKey.trim() } : {}),
           baseUrl: credBaseUrl.trim(),
+          syncAllAiStudio: isAiStudio && credSyncAllAiStudio,
         }),
       });
       setCredOpenId('');
       setCredApiKey('');
       const refreshed = await apiRequest('/api/model-config');
       setAvailability(refreshed.availability || {});
-      setNotice(`已通过 AES-256-GCM 加密保存「${p.label}」的线上凭证，立即生效（明文不会回传浏览器）。`);
+      setNotice(
+        saved?.syncedCount > 1
+          ? `已加密保存并一键同步至全部 ${saved.syncedCount} 个 Google AI Studio 模型卡片（尾号 ${saved.keyMask || '已配置'}），立即生效。`
+          : `已通过 AES-256-GCM 加密保存「${p.label}」的线上凭证，立即生效（明文不会回传浏览器）。`,
+      );
       onConfigSaved?.();
     } catch (e) {
       setError(`凭证保存失败：${(e as Error).message}`);
@@ -574,6 +583,26 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
                             placeholder={openAi ? 'https://api.deepseek.com/v1' : 'https://generativelanguage.googleapis.com'}
                             onChange={(e) => setCredBaseUrl(e.target.value)}
                           />
+                        </label>
+                      )}
+                      {!vertex && !openAi && (
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            fontSize: 12.5,
+                            color: 'var(--accent-jade)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            id={`chk-sync-all-aistudio-${p.id}`}
+                            type="checkbox"
+                            checked={credSyncAllAiStudio}
+                            onChange={(e) => setCredSyncAllAiStudio(e.target.checked)}
+                          />
+                          同时同步此 Key 到全部 Google AI Studio 卡片（文本 / 生图 / Veo / Omni / TTS / Lyria）
                         </label>
                       )}
                       <div className="row-wrap">

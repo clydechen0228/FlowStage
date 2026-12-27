@@ -134,6 +134,7 @@ app.put('/api/model-config/:id/credentials', (req, res) => {
       apiKey: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
       clearKey: req.body?.clearKey === true,
       baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
+      syncAllAiStudio: req.body?.syncAllAiStudio === true,
     });
     return res.json(out);
   } catch (err) {
