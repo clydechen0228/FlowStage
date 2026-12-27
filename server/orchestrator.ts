@@ -1131,6 +1131,7 @@ export async function startBatchProduction(
       ? shotIndices.filter((i) => i >= 0 && i < project.storyboard.length)
       : project.storyboard.map((_, idx) => idx);
 
+  const fmtTime = () => new Date().toISOString().slice(11, 19);
   const job: BatchJobState = {
     id: `batch_${randomUUID().slice(0, 10)}`,
     projectId,
@@ -1139,10 +1140,24 @@ export async function startBatchProduction(
     completedShotIndices: [],
     currentShotIndex: targets[0] ?? null,
     generateKeyframesFirst,
+    logs: [
+      {
+        time: fmtTime(),
+        level: 'info',
+        message: `批量制片队列已启动，共 ${targets.length} 个目标镜头（${generateKeyframesFirst ? '先首帧后动态视频' : '直接渲染视频'}）。`,
+      },
+    ],
     startedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
   activeBatches.set(projectId, job);
+
+  const pushLog = (level: 'info' | 'warn' | 'error' | 'ok', message: string) => {
+    const cur = activeBatches.get(projectId);
+    if (!cur || cur.id !== job.id) return;
+    cur.logs = [...(cur.logs || []), { time: fmtTime(), level, message }].slice(-40);
+    cur.updatedAt = new Date().toISOString();
+  };
 
   // Execute sequentially with checkpointing so every finished shot is persisted immediately
   (async () => {
@@ -1158,9 +1173,19 @@ export async function startBatchProduction(
         if (!shot) continue;
 
         if (generateKeyframesFirst && shot.productionRoute !== 'motion_svg' && !shot.startFrameArtifactId) {
-          await generateShotKeyframe(projectId, idx, 'start');
+          pushLog('info', `第 ${idx + 1} 镜：正在生成首帧参考图…`);
+          const kf = await generateShotKeyframe(projectId, idx, 'start');
+          pushLog(
+            kf.sourceMode === 'live_ai' ? 'ok' : 'warn',
+            `第 ${idx + 1} 镜首帧完成（引擎：${kf.model}${kf.sourceMode === 'local_studio' ? ' · 免费版无生图额度或未配密钥，已平滑降级本地图板' : ''}）。`,
+          );
         }
-        await generateShotVideoTake(projectId, idx);
+        pushLog('info', `第 ${idx + 1} 镜：正在渲染动态视频 Take (.mp4)…`);
+        const takeRes = await generateShotVideoTake(projectId, idx);
+        pushLog(
+          'ok',
+          `第 ${idx + 1} 镜动态视频已完成并归档（引擎：${takeRes.take.model}，时长 ${takeRes.take.durationSec}s）。`,
+        );
         cur.completedShotIndices.push(idx);
         cur.updatedAt = new Date().toISOString();
       }
@@ -1168,14 +1193,15 @@ export async function startBatchProduction(
       if (fin && fin.id === job.id) {
         fin.status = 'completed';
         fin.currentShotIndex = null;
-        fin.updatedAt = new Date().toISOString();
+        pushLog('ok', `全部 ${targets.length} 个镜头批量制作完成！可前往「04 · 合成精剪」导出成片母版。`);
       }
     } catch (err) {
       const fin = activeBatches.get(projectId);
       if (fin && fin.id === job.id) {
+        const errMsg = err instanceof Error ? err.message : 'BATCH_FAILED';
         fin.status = 'failed';
-        fin.error = err instanceof Error ? err.message : 'BATCH_FAILED';
-        fin.updatedAt = new Date().toISOString();
+        fin.error = errMsg;
+        pushLog('error', `批量制片中断：${errMsg.slice(0, 240)}`);
       }
     }
   })();

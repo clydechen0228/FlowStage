@@ -244,7 +244,13 @@ export async function invokeImageGeneration(input: {
     paletteHex?: string[];
     seedIndex?: number;
   };
-}): Promise<{ bytes: Buffer; mimeType: string; model: string; sourceMode: 'live_ai' | 'local_studio' }> {
+}): Promise<{
+  bytes: Buffer;
+  mimeType: string;
+  model: string;
+  sourceMode: 'live_ai' | 'local_studio';
+  fallbackReason?: string;
+}> {
   const mcpImage = await invokeExternalMcpImageOrNull({
     prompt: input.prompt,
     aspectRatio: input.aspectRatio,
@@ -252,102 +258,113 @@ export async function invokeImageGeneration(input: {
   if (mcpImage) return mcpImage;
 
   const profile = getSelectedProfile('ingredient_image');
+  let fallbackReason: string | undefined;
 
   if (hasLiveCredentials(profile)) {
     const key = resolveModelKey(profile);
     const baseUrl = resolveModelUrl(profile);
 
-    return trackedModelCall('ingredient_image', profile, async () => {
-      if (profile.provider === 'openai_image') {
-        const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/images/generations');
-        const size = input.aspectRatio === '16:9' ? '1280x720' : '720x1280';
-        const resp = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(key ? { Authorization: `Bearer ${key}` } : {}),
-          },
-          signal: AbortSignal.timeout(120000),
-          body: JSON.stringify({
+    try {
+      return await trackedModelCall('ingredient_image', profile, async () => {
+        if (profile.provider === 'openai_image') {
+          const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/images/generations');
+          const size = input.aspectRatio === '16:9' ? '1280x720' : '720x1280';
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(key ? { Authorization: `Bearer ${key}` } : {}),
+            },
+            signal: AbortSignal.timeout(120000),
+            body: JSON.stringify({
+              model: profile.model,
+              prompt: input.prompt,
+              n: 1,
+              size,
+              response_format: 'b64_json',
+            }),
+          });
+          if (!resp.ok) throw Object.assign(new Error(`IMAGE_HTTP_${resp.status}`), { status: resp.status });
+          const body = (await resp.json()) as any;
+          const b64 = body?.data?.[0]?.b64_json;
+          if (!b64) throw new Error('IMAGE_NO_B64_DATA');
+          return {
+            bytes: Buffer.from(b64, 'base64'),
+            mimeType: 'image/png',
+            model: profile.model,
+            sourceMode: 'live_ai' as const,
+          };
+        }
+
+        const ai = isVertexProvider(profile.provider)
+          ? new GoogleGenAI({
+              vertexai: true,
+              project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
+              location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
+            })
+          : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+
+        if (profile.model.startsWith('imagen-')) {
+          const res = await ai.models.generateImages({
             model: profile.model,
             prompt: input.prompt,
-            n: 1,
-            size,
-            response_format: 'b64_json',
-          }),
-        });
-        if (!resp.ok) throw Object.assign(new Error(`IMAGE_HTTP_${resp.status}`), { status: resp.status });
-        const body = (await resp.json()) as any;
-        const b64 = body?.data?.[0]?.b64_json;
-        if (!b64) throw new Error('IMAGE_NO_B64_DATA');
-        return {
-          bytes: Buffer.from(b64, 'base64'),
-          mimeType: 'image/png',
-          model: profile.model,
-          sourceMode: 'live_ai' as const,
-        };
-      }
+            config: {
+              numberOfImages: 1,
+              aspectRatio: input.aspectRatio,
+              outputMimeType: 'image/png',
+            },
+          });
+          const b64 = res.generatedImages?.[0]?.image?.imageBytes;
+          if (!b64) throw new Error('IMAGEN_NO_IMAGE_BYTES');
+          return {
+            bytes: Buffer.from(b64, 'base64'),
+            mimeType: 'image/png',
+            model: profile.model,
+            sourceMode: 'live_ai' as const,
+          };
+        }
 
-      const ai = isVertexProvider(profile.provider)
-        ? new GoogleGenAI({
-            vertexai: true,
-            project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
-            location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
-          })
-        : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+        // Nano Banana / Gemini Multimodal Image Generation (supports reference ingredient conditioning!)
+        const parts: any[] = [];
+        for (const ref of (input.referenceImages || []).slice(0, 3)) {
+          parts.push({
+            inlineData: {
+              data: ref.bytes.toString('base64'),
+              mimeType: ref.mimeType,
+            },
+          });
+        }
+        parts.push({ text: `${input.prompt}\nTarget aspect ratio: ${input.aspectRatio}.` });
 
-      if (profile.model.startsWith('imagen-')) {
-        const res = await ai.models.generateImages({
+        const res = await ai.models.generateContent({
           model: profile.model,
-          prompt: input.prompt,
+          contents: [{ role: 'user', parts }],
           config: {
-            numberOfImages: 1,
-            aspectRatio: input.aspectRatio,
-            outputMimeType: 'image/png',
+            responseModalities: ['IMAGE', 'TEXT'],
           },
         });
-        const b64 = res.generatedImages?.[0]?.image?.imageBytes;
-        if (!b64) throw new Error('IMAGEN_NO_IMAGE_BYTES');
+        const imgPart = res.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData?.data)?.inlineData;
+        if (!imgPart?.data) throw new Error('GEMINI_IMAGE_NO_INLINE_DATA');
         return {
-          bytes: Buffer.from(b64, 'base64'),
-          mimeType: 'image/png',
+          bytes: Buffer.from(imgPart.data, 'base64'),
+          mimeType: imgPart.mimeType || 'image/png',
           model: profile.model,
           sourceMode: 'live_ai' as const,
+          usageMetadata: res.usageMetadata,
         };
-      }
-
-      // Nano Banana / Gemini Multimodal Image Generation (supports reference ingredient conditioning!)
-      const parts: any[] = [];
-      for (const ref of (input.referenceImages || []).slice(0, 3)) {
-        parts.push({
-          inlineData: {
-            data: ref.bytes.toString('base64'),
-            mimeType: ref.mimeType,
-          },
-        });
-      }
-      parts.push({ text: `${input.prompt}\nTarget aspect ratio: ${input.aspectRatio}.` });
-
-      const res = await ai.models.generateContent({
-        model: profile.model,
-        contents: [{ role: 'user', parts }],
-        config: {
-          responseModalities: ['IMAGE', 'TEXT'],
-        },
       });
-      const imgPart = res.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData?.data)?.inlineData;
-      if (!imgPart?.data) throw new Error('GEMINI_IMAGE_NO_INLINE_DATA');
-      return {
-        bytes: Buffer.from(imgPart.data, 'base64'),
-        mimeType: imgPart.mimeType || 'image/png',
-        model: profile.model,
-        sourceMode: 'live_ai' as const,
-        usageMetadata: res.usageMetadata,
-      };
-    });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (/\b(429|403|404)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED/i.test(msg)) {
+        fallbackReason = `在线生图模型 ${profile.model} 配额受限或未开通计费（429/403），已自动降级为本地工作室概念图板`;
+        console.warn('[ImageGen] Quota/billing fallback:', msg.slice(0, 200));
+      } else {
+        throw err;
+      }
+    }
   }
 
-  // Deterministic Local Studio Concept Plate when provider key is not configured yet
+  // Deterministic Local Studio Concept Plate when provider key is not configured or Free Tier quota is 0
   const bytes = renderStudioConceptPlatePng({
     aspect: input.aspectRatio,
     ...input.fallbackMeta,
@@ -357,6 +374,7 @@ export async function invokeImageGeneration(input: {
     mimeType: 'image/png',
     model: 'flowstage-local-plate-v1',
     sourceMode: 'local_studio',
+    fallbackReason,
   };
 }
 
@@ -381,98 +399,107 @@ export async function invokeVeoVideoOrNull(input: {
   const key = resolveModelKey(profile);
   const baseUrl = resolveModelUrl(profile);
 
-  return trackedModelCall('shot_video', profile, async () => {
-    const ai = isVertexProvider(profile.provider)
-      ? new GoogleGenAI({
-          vertexai: true,
-          project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
-          location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
-        })
-      : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl, timeout: 180000 } } : { httpOptions: { timeout: 180000 } }) });
+  try {
+    return await trackedModelCall('shot_video', profile, async () => {
+      const ai = isVertexProvider(profile.provider)
+        ? new GoogleGenAI({
+            vertexai: true,
+            project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
+            location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
+          })
+        : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl, timeout: 180000 } } : { httpOptions: { timeout: 180000 } }) });
 
-    // Scentora Gemini Omni 1.1 Flash path via interactions.create
-    if (/omni/i.test(profile.model)) {
-      const omniInput = input.startFrame
-        ? [
-            {
-              type: 'image' as const,
-              data: input.startFrame.bytes.toString('base64'),
-              mime_type: input.startFrame.mimeType,
-            },
-            { type: 'text' as const, text: input.prompt },
-          ]
-        : input.prompt;
-      const result = await (ai as any).interactions.create({
-        model: profile.model,
-        input: omniInput,
-        response_format: { type: 'video', aspect_ratio: input.aspectRatio, resolution: '720p' },
-      });
-      const encoded = result?.output_video?.data;
-      if (result?.status !== 'completed' || !encoded) {
-        throw Object.assign(new Error('GEMINI_OMNI_NO_VIDEO'), { code: 'GEMINI_OMNI_NO_VIDEO' });
+      // Scentora Gemini Omni 1.1 Flash path via interactions.create
+      if (/omni/i.test(profile.model)) {
+        const omniInput = input.startFrame
+          ? [
+              {
+                type: 'image' as const,
+                data: input.startFrame.bytes.toString('base64'),
+                mime_type: input.startFrame.mimeType,
+              },
+              { type: 'text' as const, text: input.prompt },
+            ]
+          : input.prompt;
+        const result = await (ai as any).interactions.create({
+          model: profile.model,
+          input: omniInput,
+          response_format: { type: 'video', aspect_ratio: input.aspectRatio, resolution: '720p' },
+        });
+        const encoded = result?.output_video?.data;
+        if (result?.status !== 'completed' || !encoded) {
+          throw Object.assign(new Error('GEMINI_OMNI_NO_VIDEO'), { code: 'GEMINI_OMNI_NO_VIDEO' });
+        }
+        return {
+          bytes: Buffer.from(encoded, 'base64'),
+          model: profile.model,
+          sourceMode: 'live_ai' as const,
+        };
       }
-      return {
-        bytes: Buffer.from(encoded, 'base64'),
-        model: profile.model,
-        sourceMode: 'live_ai' as const,
-      };
-    }
 
-    let operation = await (ai.models as any).generateVideos({
-      model: profile.model,
-      prompt: input.prompt,
-      ...(input.startFrame
-        ? {
-            image: {
-              imageBytes: input.startFrame.bytes.toString('base64'),
-              mimeType: input.startFrame.mimeType,
-            },
-          }
-        : {}),
-      config: {
-        aspectRatio: input.aspectRatio,
-        numberOfVideos: 1,
-        ...(input.endFrame
+      let operation = await (ai.models as any).generateVideos({
+        model: profile.model,
+        prompt: input.prompt,
+        ...(input.startFrame
           ? {
-              lastFrame: {
-                imageBytes: input.endFrame.bytes.toString('base64'),
-                mimeType: input.endFrame.mimeType,
+              image: {
+                imageBytes: input.startFrame.bytes.toString('base64'),
+                mimeType: input.startFrame.mimeType,
               },
             }
           : {}),
-      },
+        config: {
+          aspectRatio: input.aspectRatio,
+          numberOfVideos: 1,
+          ...(input.endFrame
+            ? {
+                lastFrame: {
+                  imageBytes: input.endFrame.bytes.toString('base64'),
+                  mimeType: input.endFrame.mimeType,
+                },
+              }
+            : {}),
+        },
+      });
+
+      const deadline = Date.now() + 180000;
+      while (!operation.done && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 4500));
+        operation = await (ai.operations as any).getVideosOperation({ operation });
+      }
+      if (!operation.done) throw new Error('VEO_OPERATION_TIMEOUT');
+
+      const videoObj = operation.response?.generatedVideos?.[0]?.video;
+      if (videoObj?.videoBytes) {
+        return {
+          bytes: Buffer.from(videoObj.videoBytes, 'base64'),
+          model: profile.model,
+          sourceMode: 'live_ai' as const,
+        };
+      }
+      if (videoObj?.uri) {
+        const dlUrl = new URL(videoObj.uri);
+        const headers: Record<string, string> = {};
+        if (!isVertexProvider(profile.provider) && key) headers['x-goog-api-key'] = key;
+        if (isVertexProvider(profile.provider) && key) headers.Authorization = `Bearer ${key}`;
+        const resp = await fetch(dlUrl, { headers, signal: AbortSignal.timeout(60000) });
+        if (!resp.ok) throw new Error(`VEO_DOWNLOAD_HTTP_${resp.status}`);
+        return {
+          bytes: Buffer.from(await resp.arrayBuffer()),
+          model: profile.model,
+          sourceMode: 'live_ai' as const,
+        };
+      }
+      throw new Error('VEO_NO_VIDEO_OUTPUT');
     });
-
-    const deadline = Date.now() + 180000;
-    while (!operation.done && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 4500));
-      operation = await (ai.operations as any).getVideosOperation({ operation });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    if (/\b(429|403|404)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED/i.test(msg)) {
+      console.warn('[VideoGen] Quota/billing fallback to local camera motion:', msg.slice(0, 200));
+      return null;
     }
-    if (!operation.done) throw new Error('VEO_OPERATION_TIMEOUT');
-
-    const videoObj = operation.response?.generatedVideos?.[0]?.video;
-    if (videoObj?.videoBytes) {
-      return {
-        bytes: Buffer.from(videoObj.videoBytes, 'base64'),
-        model: profile.model,
-        sourceMode: 'live_ai' as const,
-      };
-    }
-    if (videoObj?.uri) {
-      const dlUrl = new URL(videoObj.uri);
-      const headers: Record<string, string> = {};
-      if (!isVertexProvider(profile.provider) && key) headers['x-goog-api-key'] = key;
-      if (isVertexProvider(profile.provider) && key) headers.Authorization = `Bearer ${key}`;
-      const resp = await fetch(dlUrl, { headers, signal: AbortSignal.timeout(60000) });
-      if (!resp.ok) throw new Error(`VEO_DOWNLOAD_HTTP_${resp.status}`);
-      return {
-        bytes: Buffer.from(await resp.arrayBuffer()),
-        model: profile.model,
-        sourceMode: 'live_ai' as const,
-      };
-    }
-    throw new Error('VEO_NO_VIDEO_OUTPUT');
-  });
+    throw err;
+  }
 }
 
 export async function invokeTtsOrNull(input: {

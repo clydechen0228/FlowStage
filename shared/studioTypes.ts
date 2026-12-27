@@ -180,6 +180,12 @@ export interface MediaArtifactRecord {
   createdAt: string;
 }
 
+export interface BatchJobLogEntry {
+  time: string;
+  level: 'info' | 'warn' | 'error' | 'ok';
+  message: string;
+}
+
 export interface BatchJobState {
   id: string;
   projectId: string;
@@ -189,6 +195,7 @@ export interface BatchJobState {
   currentShotIndex: number | null;
   generateKeyframesFirst: boolean;
   error?: string;
+  logs?: BatchJobLogEntry[];
   startedAt: string;
   updatedAt: string;
 }

@@ -185,19 +185,68 @@ export const ProductionStage: React.FC<{
           </div>
         </div>
 
-        {batch && (batch.status === 'running' || batch.status === 'completed') && (
+        {batch && (
           <div className="panel-inset stack-sm">
             <div className="row-between" style={{ fontSize: 12.5 }}>
               <span>
                 {batch.status === 'running'
                   ? `正在制作第 ${(batch.currentShotIndex ?? 0) + 1} 镜（已完成 ${batch.completedShotIndices.length}/${batch.targetShotIndices.length}）`
-                  : `批量镜头制片全部完成 (${batch.completedShotIndices.length}/${batch.targetShotIndices.length})`}
+                  : batch.status === 'completed'
+                    ? `批量镜头制片全部完成 (${batch.completedShotIndices.length}/${batch.targetShotIndices.length})`
+                    : `批量镜头制片中断 (${batch.completedShotIndices.length}/${batch.targetShotIndices.length})`}
               </span>
-              <span className="mono">{batchPct}%</span>
+              <span
+                className={`badge ${
+                  batch.status === 'completed'
+                    ? 'badge-jade'
+                    : batch.status === 'failed'
+                      ? 'badge-rose'
+                      : 'badge-amber'
+                } mono`}
+              >
+                {batch.status === 'failed' ? '失败' : `${batchPct}%`}
+              </span>
             </div>
             <div className="progress-bar">
               <div className="progress-fill" style={{ width: `${batchPct}%` }} />
             </div>
+            {batch.status === 'failed' && batch.error && (
+              <div className="banner banner-error" role="alert" style={{ fontSize: 12 }}>
+                <span>失败原因：{batch.error.slice(0, 320)}</span>
+              </div>
+            )}
+            {batch.logs && batch.logs.length > 0 && (
+              <div
+                className="mono"
+                style={{
+                  background: 'rgba(0,0,0,0.28)',
+                  borderRadius: 6,
+                  padding: '8px 10px',
+                  maxHeight: 150,
+                  overflowY: 'auto',
+                  fontSize: 11.5,
+                  lineHeight: 1.55,
+                }}
+              >
+                {batch.logs.map((entry, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      color:
+                        entry.level === 'error'
+                          ? 'var(--accent-rose)'
+                          : entry.level === 'warn'
+                            ? 'var(--accent-amber)'
+                            : entry.level === 'ok'
+                              ? 'var(--accent-jade)'
+                              : 'var(--text-secondary)',
+                    }}
+                  >
+                    [{entry.time}] {entry.message}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
