@@ -95,19 +95,56 @@ export const CompositorStage: React.FC<{
           </div>
 
           <label className="field-label">
-            <span className="row-between">
-              <span>A1 口播人声增益 (Voice Gain)</span>
-              <span className="mono">{Math.round(project.audio.voiceVolume * 100)}%</span>
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={1.5}
-              step={0.05}
-              value={project.audio.voiceVolume}
-              onChange={(e) => updateAudio({ voiceVolume: Number(e.target.value) })}
-            />
+            视频原声与旁白混音策略（防止旁白压掉视频人物对白）
+            <select
+              id="select-narration-mix-mode"
+              className="select"
+              value={project.audio.narrationMixMode || 'balanced'}
+              onChange={(e) =>
+                updateAudio({
+                  narrationMixMode: e.target.value as 'video_first' | 'balanced' | 'narration_only',
+                })
+              }
+            >
+              <option value="video_first">仅留视频原声对白 + 配乐（关闭外部旁白，推荐 Omni/Veo 带声镜头）</option>
+              <option value="balanced">视频原声优先 + 精简柔和旁白 + 配乐（三轨平衡）</option>
+              <option value="narration_only">纯外部 A1 配音 + 配乐（静音视频原声，适合静帧漫剧）</option>
+            </select>
           </label>
+
+          {project.audio.narrationMixMode !== 'narration_only' && (
+            <label className="field-label">
+              <span className="row-between">
+                <span>V0 视频原生对白 / 音效音量 (Video Native Audio)</span>
+                <span className="mono">{Math.round((project.audio.videoAudioVolume ?? 1.0) * 100)}%</span>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={project.audio.videoAudioVolume ?? 1.0}
+                onChange={(e) => updateAudio({ videoAudioVolume: Number(e.target.value) })}
+              />
+            </label>
+          )}
+
+          {project.audio.narrationMixMode !== 'video_first' && (
+            <label className="field-label">
+              <span className="row-between">
+                <span>A1 外部口播旁白增益 (Voice Gain)</span>
+                <span className="mono">{Math.round(project.audio.voiceVolume * 100)}%</span>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.05}
+                value={project.audio.voiceVolume}
+                onChange={(e) => updateAudio({ voiceVolume: Number(e.target.value) })}
+              />
+            </label>
+          )}
 
           <label className="field-label">
             <span className="row-between">
@@ -117,8 +154,8 @@ export const CompositorStage: React.FC<{
             <input
               type="range"
               min={0}
-              max={0.6}
-              step={0.02}
+              max={1.0}
+              step={0.05}
               value={project.audio.bgmVolume}
               onChange={(e) => updateAudio({ bgmVolume: Number(e.target.value) })}
             />

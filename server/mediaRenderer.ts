@@ -780,6 +780,8 @@ export async function composeMasterTimelineMp4(input: {
   burnSubtitles: boolean;
   voiceVolume: number;
   bgmVolume: number;
+  videoAudioVolume?: number;
+  narrationMixMode?: 'video_first' | 'balanced' | 'narration_only';
   autoDucking: boolean;
   highQuality: boolean;
 }): Promise<{
@@ -1005,33 +1007,45 @@ export async function composeMasterTimelineMp4(input: {
     }
 
     const finalPath = path.join(work, 'master.mp4');
-    // Balanced 3-track cinema mix: Video Native SFX (0:a) + Voiceover + Lyria BGM
-    // Compensate for FFmpeg 4.1 amix 1/N averaging so BGM and native video SFX stay vividly audible!
-    const vVol = Math.max(0, Math.min(1.8, input.voiceVolume ?? 1.0));
-    const bVol = Math.max(0.15, Math.min(1.0, input.bgmVolume ?? 0.35));
-    const sfxVol = 0.55;
+    // 3-mode cinema mix: Video Native Dialogue/SFX (0:a) + External Narration (A1) + Lyria BGM (A2)
+    const mixMode = input.narrationMixMode || 'balanced';
+    const effectiveVoiceFile = mixMode === 'video_first' ? null : voiceFile;
+    const sfxVol = mixMode === 'narration_only' ? 0 : Math.max(0, Math.min(1.5, input.videoAudioVolume ?? 1.0));
+    const vVol = Math.max(0, Math.min(1.8, input.voiceVolume ?? 1.0)) * (mixMode === 'balanced' && sfxVol > 0 ? 0.72 : 1.0);
+    const bVol = Math.max(0.05, Math.min(1.0, input.bgmVolume ?? 0.35));
+
     let audioFilter = '';
-    if (voiceFile && bgmFile) {
-      // 3 inputs -> multiply each by 3.0 to cancel FFmpeg 4.1 amix 1/3 scaling, then soft-limit
-      const bgmGain = (input.autoDucking ? bVol * 0.85 : bVol) * 3.0;
-      const voGain = vVol * 2.55;
+    if (effectiveVoiceFile && bgmFile && sfxVol > 0) {
+      // 3 tracks: Video Native Audio + External Narration + BGM (cancel FFmpeg 4.1 amix 1/3 scaling)
+      const bgmGain = (input.autoDucking ? bVol * 0.8 : bVol) * 3.0;
+      const voGain = vVol * 3.0;
       const sfxGain = sfxVol * 3.0;
       audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${sfxGain.toFixed(3)},apad[sfx];[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${voGain.toFixed(3)},apad[vo];[2:a]aresample=44100,aformat=channel_layouts=stereo,volume=${bgmGain.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[sfx][vo][bgm]amix=inputs=3:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`;
-    } else if (voiceFile) {
-      const voGain = vVol * 1.8;
+    } else if (effectiveVoiceFile && bgmFile) {
+      // 2 tracks: Narration Only + BGM (Video native audio muted)
+      const bgmGain = (input.autoDucking ? bVol * 0.8 : bVol) * 2.0;
+      const voGain = vVol * 2.0;
+      audioFilter = `[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${voGain.toFixed(3)},apad[vo];[2:a]aresample=44100,aformat=channel_layouts=stereo,volume=${bgmGain.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[vo][bgm]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`;
+    } else if (effectiveVoiceFile && sfxVol > 0) {
+      const voGain = vVol * 2.0;
       const sfxGain = sfxVol * 2.0;
       audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${sfxGain.toFixed(3)},apad[sfx];[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${voGain.toFixed(3)},apad[vo];[sfx][vo]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`;
-    } else if (bgmFile) {
-      const bgmGain = bVol * 2.0;
+    } else if (effectiveVoiceFile) {
+      audioFilter = `[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${vVol.toFixed(3)},apad,alimiter=limit=0.95[aout]`;
+    } else if (bgmFile && sfxVol > 0) {
+      // Video First mode: Video Native Dialogue/SFX + Lyria BGM (no external narration!)
+      const bgmGain = (input.autoDucking ? bVol * 0.82 : bVol) * 2.0;
       const sfxGain = sfxVol * 2.0;
       audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${sfxGain.toFixed(3)},apad[sfx];[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${bgmGain.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[sfx][bgm]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`;
+    } else if (bgmFile) {
+      audioFilter = `[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${bVol.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2,alimiter=limit=0.95[aout]`;
     } else {
-      audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=1.0[aout]`;
+      audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${Math.max(0.1, sfxVol).toFixed(3)}[aout]`;
     }
 
     const baseArgs = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', visualPath];
-    if (voiceFile && bgmFile) baseArgs.push('-i', voiceFile, '-stream_loop', '-1', '-i', bgmFile);
-    else if (voiceFile) baseArgs.push('-i', voiceFile);
+    if (effectiveVoiceFile && bgmFile) baseArgs.push('-i', effectiveVoiceFile, '-stream_loop', '-1', '-i', bgmFile);
+    else if (effectiveVoiceFile) baseArgs.push('-i', effectiveVoiceFile);
     else if (bgmFile) baseArgs.push('-stream_loop', '-1', '-i', bgmFile);
     baseArgs.push('-map', '0:v:0', '-filter_complex', audioFilter, '-map', '[aout]');
 

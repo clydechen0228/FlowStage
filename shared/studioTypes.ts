@@ -146,8 +146,10 @@ export interface AudioProduction {
   voiceMode: 'continuous' | 'per_shot' | 'multi_cast';
   voiceCast?: Record<string, string>;
   dialogueScript?: DialogueLine[];
+  narrationMixMode?: 'video_first' | 'balanced' | 'narration_only';
+  videoAudioVolume?: number; // 0..1.5
   voiceVolume: number; // 0..1.5
-  bgmVolume: number; // 0..0.6
+  bgmVolume: number; // 0..1.0
   autoDucking: boolean;
   burnSubtitles: boolean;
   narrationArtifactId?: string;

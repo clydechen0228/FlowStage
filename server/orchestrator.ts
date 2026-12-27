@@ -1537,20 +1537,30 @@ export async function composeProjectMasterVideo(
   if (!project) throw new Error('PROJECT_NOT_FOUND');
   if (!project.storyboard.length) throw new Error('STORYBOARD_EMPTY');
 
-  // Auto-produce any missing shot visuals, score, or narration if requested (1-click end-to-end orchestration!)
+  // Auto-produce any missing or ephemeral-evicted shot visuals, score, or narration (self-heals after Cloud Run restarts!)
   if (options.autoPrepareMissing !== false) {
     for (let i = 0; i < project.storyboard.length; i++) {
       const s = project.storyboard[i];
-      if (!s.activeTakeArtifactId && !s.startFrameArtifactId) {
+      const existingId = s.activeTakeArtifactId || s.startFrameArtifactId;
+      const readable = existingId ? Boolean(readMediaBytes(existingId)) : false;
+      if (!existingId || !readable) {
+        if (!readable && existingId) {
+          s.activeTakeArtifactId = undefined;
+          s.startFrameArtifactId = undefined;
+          saveProject(project);
+        }
         const res = await generateShotVideoTake(projectId, i);
         project = res.project;
       }
     }
-    if (!project.audio.musicArtifactId) {
+    if (!project.audio.musicArtifactId || !readMediaBytes(project.audio.musicArtifactId)) {
       const m = await generateProjectScore(projectId);
       project = m.project;
     }
-    if (!project.audio.narrationArtifactId) {
+    if (
+      project.audio.narrationMixMode !== 'video_first' &&
+      (!project.audio.narrationArtifactId || !readMediaBytes(project.audio.narrationArtifactId))
+    ) {
       const n = await generateProjectNarration(projectId, false);
       project = n.project;
     }
@@ -1579,6 +1589,8 @@ export async function composeProjectMasterVideo(
     narrationBytes: narrationMedia?.bytes,
     bgmBytes: bgmMedia?.bytes,
     srtText,
+    videoAudioVolume: project.audio.videoAudioVolume ?? 1.0,
+    narrationMixMode: project.audio.narrationMixMode || 'balanced',
     burnSubtitles: project.audio.burnSubtitles,
     voiceVolume: project.audio.voiceVolume,
     bgmVolume: project.audio.bgmVolume,
