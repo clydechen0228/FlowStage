@@ -814,7 +814,7 @@ export async function composeMasterTimelineMp4(input: {
       const isVideo = mat.mimeType === 'video/mp4' || mat.mimeType === 'video/webm';
 
       const cacheKey = createHash('sha256')
-        .update('flowstage-seg-v1')
+        .update('flowstage-seg-v2-sfx')
         .update(mat.mimeType)
         .update(isVideo ? 'video' : shot.cameraMotion)
         .update(JSON.stringify({ dims, segDuration, hq: input.highQuality }))
@@ -841,47 +841,68 @@ export async function composeMasterTimelineMp4(input: {
 
       const scalePad = `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=black`;
       let vf: string;
+      let srcHasAudio = false;
       if (isVideo) {
         const srcDur = await probeMediaDuration(srcFile);
         const factor = (segDuration / Math.max(0.5, srcDur)).toFixed(6);
         vf = `${scalePad},setpts=${factor}*(PTS-STARTPTS),fps=24,tpad=stop_mode=clone:stop_duration=${segDuration},trim=duration=${segDuration},setpts=PTS-STARTPTS`;
+        const audioProbe = await execFileAsync(
+          FFPROBE_BIN,
+          ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', srcFile],
+          { timeout: 15000, maxBuffer: 2048 },
+        ).catch(() => ({ stdout: '' }));
+        srcHasAudio = audioProbe.stdout.trim().length > 0;
       } else {
         vf = buildImageCameraFilter(shot.cameraMotion, segDuration, dims);
       }
 
       const needsLoop = !isVideo && shot.cameraMotion === 'static';
-      await execFileAsync(
-        FFMPEG_BIN,
-        [
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-nostdin',
-          ...(needsLoop ? ['-loop', '1', '-framerate', '24'] : []),
-          '-i',
-          srcFile,
-          '-vf',
-          vf,
-          '-an',
-          '-r',
-          '24',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-crf',
-          input.highQuality ? '19' : '27',
-          '-threads',
-          '2',
-          '-pix_fmt',
-          'yuv420p',
-          '-t',
-          String(segDuration),
-          '-y',
-          segFile,
-        ],
-        { timeout: 180000, maxBuffer: 8192 },
+      const segArgs: string[] = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        ...(needsLoop ? ['-loop', '1', '-framerate', '24'] : []),
+        '-i',
+        srcFile,
+      ];
+      if (!srcHasAudio) {
+        segArgs.push('-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo');
+      }
+      segArgs.push(
+        '-vf',
+        vf,
+        '-map',
+        '0:v:0',
+        '-map',
+        srcHasAudio ? '0:a:0' : '1:a:0',
+        ...(srcHasAudio ? ['-af', `aresample=44100,apad=whole_dur=${segDuration}`] : []),
+        '-r',
+        '24',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        input.highQuality ? '19' : '27',
+        '-threads',
+        '2',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
+        '-b:a',
+        '128k',
+        '-t',
+        String(segDuration),
+        '-y',
+        segFile,
       );
+      await execFileAsync(FFMPEG_BIN, segArgs, { timeout: 180000, maxBuffer: 8192 });
 
       const tmpCache = path.join(SEGMENT_CACHE_DIR, `${cacheKey}.${randomUUID()}.tmp`);
       try {
@@ -897,6 +918,7 @@ export async function composeMasterTimelineMp4(input: {
     const visualPath = path.join(work, 'visual.mp4');
     if (hasXfade && segments.length > 1) {
       const filters = segments.map((_, idx) => `[${idx}:v]fps=24,settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v${idx}]`);
+      const aInputs = segments.map((_, idx) => `[${idx}:a]`).join('');
       let cur = 'v0';
       let offset = durations[0];
       for (let i = 1; i < segments.length; i++) {
@@ -912,6 +934,7 @@ export async function composeMasterTimelineMp4(input: {
         cur = next;
         offset += durations[i];
       }
+      filters.push(`${aInputs}concat=n=${segments.length}:v=0:a=1[sfx_concat]`);
       await execFileAsync(
         FFMPEG_BIN,
         [
@@ -924,7 +947,8 @@ export async function composeMasterTimelineMp4(input: {
           filters.join(';'),
           '-map',
           `[${cur}]`,
-          '-an',
+          '-map',
+          '[sfx_concat]',
           '-r',
           '24',
           '-c:v',
@@ -933,8 +957,18 @@ export async function composeMasterTimelineMp4(input: {
           'veryfast',
           '-crf',
           input.highQuality ? '19' : '27',
+          '-threads',
+          '2',
           '-pix_fmt',
           'yuv420p',
+          '-c:a',
+          'aac',
+          '-ar',
+          '44100',
+          '-ac',
+          '2',
+          '-b:a',
+          '128k',
           '-t',
           String(plannedTotal),
           '-y',
@@ -964,15 +998,6 @@ export async function composeMasterTimelineMp4(input: {
       await writeFile(bgmFile, input.bgmBytes);
     }
 
-    const silenceFile = path.join(work, 'silence.wav');
-    if (!voiceFile && !bgmFile) {
-      await execFileAsync(
-        FFMPEG_BIN,
-        ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', String(plannedTotal), '-y', silenceFile],
-        { timeout: 30000 },
-      );
-    }
-
     let srtFile: string | null = null;
     if (input.burnSubtitles && input.srtText?.trim()) {
       srtFile = path.join(work, 'subs.srt');
@@ -980,41 +1005,54 @@ export async function composeMasterTimelineMp4(input: {
     }
 
     const finalPath = path.join(work, 'master.mp4');
-    const vVol = Math.max(0, Math.min(2.0, input.voiceVolume ?? 1.0));
-    const bVol = Math.max(0, Math.min(1.0, input.bgmVolume ?? 0.24));
+    // Balanced 3-track cinema mix: Video Native SFX (0:a) + Voiceover + Lyria BGM
+    // Compensate for FFmpeg 4.1 amix 1/N averaging so BGM and native video SFX stay vividly audible!
+    const vVol = Math.max(0, Math.min(1.8, input.voiceVolume ?? 1.0));
+    const bVol = Math.max(0.15, Math.min(1.0, input.bgmVolume ?? 0.35));
+    const sfxVol = 0.55;
     let audioFilter = '';
     if (voiceFile && bgmFile) {
-      const duckedBgm = input.autoDucking ? bVol * 0.58 : bVol;
-      audioFilter = `[1:a]aresample=44100,volume=${vVol.toFixed(3)},apad[vo];[2:a]aresample=44100,volume=${duckedBgm.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[vo][bgm]amix=inputs=2:duration=first:dropout_transition=0[aout]`;
+      // 3 inputs -> multiply each by 3.0 to cancel FFmpeg 4.1 amix 1/3 scaling, then soft-limit
+      const bgmGain = (input.autoDucking ? bVol * 0.85 : bVol) * 3.0;
+      const voGain = vVol * 2.55;
+      const sfxGain = sfxVol * 3.0;
+      audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${sfxGain.toFixed(3)},apad[sfx];[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${voGain.toFixed(3)},apad[vo];[2:a]aresample=44100,aformat=channel_layouts=stereo,volume=${bgmGain.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[sfx][vo][bgm]amix=inputs=3:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`;
     } else if (voiceFile) {
-      audioFilter = `[1:a]aresample=44100,volume=${vVol.toFixed(3)},apad[aout]`;
+      const voGain = vVol * 1.8;
+      const sfxGain = sfxVol * 2.0;
+      audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${sfxGain.toFixed(3)},apad[sfx];[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${voGain.toFixed(3)},apad[vo];[sfx][vo]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`;
     } else if (bgmFile) {
-      audioFilter = `[1:a]aresample=44100,volume=${bVol.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[aout]`;
+      const bgmGain = bVol * 2.0;
+      const sfxGain = sfxVol * 2.0;
+      audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${sfxGain.toFixed(3)},apad[sfx];[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=${bgmGain.toFixed(3)},afade=t=out:st=${Math.max(0, plannedTotal - 2)}:d=2[bgm];[sfx][bgm]amix=inputs=2:duration=first:dropout_transition=0,alimiter=limit=0.95[aout]`;
     } else {
-      audioFilter = `[1:a]aresample=44100[aout]`;
+      audioFilter = `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=1.0[aout]`;
     }
 
     const baseArgs = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', visualPath];
     if (voiceFile && bgmFile) baseArgs.push('-i', voiceFile, '-stream_loop', '-1', '-i', bgmFile);
     else if (voiceFile) baseArgs.push('-i', voiceFile);
     else if (bgmFile) baseArgs.push('-stream_loop', '-1', '-i', bgmFile);
-    else baseArgs.push('-i', silenceFile);
     baseArgs.push('-map', '0:v:0', '-filter_complex', audioFilter, '-map', '[aout]');
 
-    const tailArgs = ['-c:a', 'aac', '-b:a', '160k', '-t', String(plannedTotal), '-movflags', '+faststart', '-y', finalPath];
+    const tailArgs = ['-c:a', 'aac', '-b:a', '192k', '-t', String(plannedTotal), '-movflags', '+faststart', '-y', finalPath];
 
     if (srtFile) {
       const escapedSrt = srtFile.replace(/\\/g, '/').replace(/:/g, '\\:');
+      const fontsDir = path.resolve(process.cwd(), 'assets/fonts').replace(/\\/g, '/').replace(/:/g, '\\:');
+      const subFont = existsSync(BUNDLED_CJK_FONT) ? 'WenQuanYi Zen Hei' : 'Noto Sans CJK SC';
       const withSubs = [
         ...baseArgs,
         '-vf',
-        `subtitles='${escapedSrt}':force_style='FontName=Noto Sans CJK SC,FontSize=18,PrimaryColour=&H00F8FAFC,OutlineColour=&H000D1117,BorderStyle=3,Outline=1.6,Shadow=0,MarginV=28'`,
+        `subtitles='${escapedSrt}':fontsdir='${fontsDir}':force_style='FontName=${subFont},FontSize=18,PrimaryColour=&H00F8FAFC,OutlineColour=&H000D1117,BorderStyle=3,Outline=1.6,Shadow=0,MarginV=28'`,
         '-c:v',
         'libx264',
         '-preset',
         'veryfast',
         '-crf',
         input.highQuality ? '19' : '27',
+        '-threads',
+        '2',
         '-pix_fmt',
         'yuv420p',
         ...tailArgs,

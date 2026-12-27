@@ -18,7 +18,7 @@ describe('FlowStage Model Settings, 4-Stage Video Engine & MCP Integration', () 
     expect(initial.version).toBe(1);
     expect(initial.configuration.profiles.length).toBeGreaterThanOrEqual(12);
     expect(initial.configuration.bindings.writer_script).toBe('gemini-pro-studio');
-    expect(initial.configuration.bindings.shot_video).toBe('veo31-studio');
+    expect(initial.configuration.bindings.shot_video).toBe('scentora-gemini-omni');
 
     // Encrypt online credential and ensure plaintext never appears in metadata
     const savedCred = modelSvc.saveProfileCredential('deepseek-compat', {
