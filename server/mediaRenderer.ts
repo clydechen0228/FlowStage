@@ -259,12 +259,13 @@ export function buildImageCameraFilter(
   dimensions: { width: number; height: number },
 ): string {
   const { width, height } = dimensions;
-  const frames = Math.max(2, Math.round(durationSec * 24) - 1);
+  const totalFrames = Math.max(24, Math.round(durationSec * 24));
+  const frames = Math.max(2, totalFrames - 1);
   const p = `min(on/${frames},1)`;
-  const base = `scale=${width * 2}:${height * 2}:force_original_aspect_ratio=decrease,pad=${width * 2}:${height * 2}:(ow-iw)/2:(oh-ih)/2:color=black`;
+  const base = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`;
 
   if (motion === 'static') {
-    return `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
+    return `${base},fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
   }
 
   let z = `1+0.09*${p}`;
@@ -303,7 +304,7 @@ export function buildImageCameraFilter(
       break;
   }
 
-  return `${base},zoompan=z='${z}':x='${x}':y='${y}':d=1:s=${width}x${height}:fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
+  return `${base},zoompan=z='${z}':x='${x}':y='${y}':d=${totalFrames}:s=${width}x${height}:fps=24,trim=duration=${durationSec},setpts=PTS-STARTPTS`;
 }
 
 export async function renderStillKeyframeToMp4(input: {
@@ -321,6 +322,7 @@ export async function renderStillKeyframeToMp4(input: {
     const out = path.join(work, 'shot.mp4');
     await writeFile(src, input.imageBytes);
     const vf = buildImageCameraFilter(input.cameraMotion, input.durationSec, dims);
+    const isStatic = input.cameraMotion === 'static';
     await execFileAsync(
       FFMPEG_BIN,
       [
@@ -328,10 +330,7 @@ export async function renderStillKeyframeToMp4(input: {
         '-loglevel',
         'error',
         '-nostdin',
-        '-loop',
-        '1',
-        '-framerate',
-        '24',
+        ...(isStatic ? ['-loop', '1', '-framerate', '24'] : []),
         '-i',
         src,
         '-vf',
@@ -344,7 +343,9 @@ export async function renderStillKeyframeToMp4(input: {
         '-preset',
         'veryfast',
         '-crf',
-        '21',
+        '22',
+        '-threads',
+        '2',
         '-pix_fmt',
         'yuv420p',
         '-t',
@@ -673,6 +674,7 @@ export async function composeMasterTimelineMp4(input: {
         vf = buildImageCameraFilter(shot.cameraMotion, segDuration, dims);
       }
 
+      const needsLoop = !isVideo && shot.cameraMotion === 'static';
       await execFileAsync(
         FFMPEG_BIN,
         [
@@ -680,7 +682,7 @@ export async function composeMasterTimelineMp4(input: {
           '-loglevel',
           'error',
           '-nostdin',
-          ...(isVideo ? [] : ['-loop', '1', '-framerate', '24']),
+          ...(needsLoop ? ['-loop', '1', '-framerate', '24'] : []),
           '-i',
           srcFile,
           '-vf',
@@ -694,6 +696,8 @@ export async function composeMasterTimelineMp4(input: {
           'veryfast',
           '-crf',
           input.highQuality ? '19' : '27',
+          '-threads',
+          '2',
           '-pix_fmt',
           'yuv420p',
           '-t',
