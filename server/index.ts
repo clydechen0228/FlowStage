@@ -41,6 +41,12 @@ import { MCP_SERVER_INFO, MCP_TOOLS, handleMcpJsonRpc } from './mcpServer';
 
 export const app = express();
 app.use(express.json({ limit: '35mb' }));
+app.use((req, _res, next) => {
+  if (req.url.startsWith('/api/')) {
+    console.log(`[API] ${req.method} ${req.url}`);
+  }
+  next();
+});
 
 // Health & capabilities
 app.get('/api/health', (_req, res) => {

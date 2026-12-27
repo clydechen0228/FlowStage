@@ -1,10 +1,16 @@
 export async function apiRequest<T = any>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method || 'GET').toUpperCase();
+  const body =
+    init.body !== undefined ? init.body : method === 'POST' || method === 'PUT' ? '{}' : undefined;
+  const headers: Record<string, string> = {
+    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...((init.headers as Record<string, string>) || {}),
+  };
   const res = await fetch(path, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init.headers || {}),
-    },
+    method,
+    body,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
