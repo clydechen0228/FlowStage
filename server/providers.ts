@@ -238,21 +238,53 @@ function isSafetyBlockedError(err: unknown): boolean {
   return /prohibited content|SAFETY|blocked due to|content guidelines|harmful/i.test(msg);
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label}_TIMEOUT_${Math.round(ms / 1000)}S`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 function sanitizePromptForSafety(prompt: string): string {
   return (
     prompt
-      .replace(/\b(blood|bloody|bleeding|gore|kill|killing|murder|shoot|shooting|firing|firearm|gun|rifle|crossbow|weapon|weapons|spear|sword|blade|arrow|arrows|flaming arrows|explosion|explosive|ambush|attack|battlefield|burning)\b/gi, (m) => {
-        const low = m.toLowerCase();
-        if (low.includes('blood')) return 'rainwater';
-        if (low.includes('spear') || low.includes('sword') || low.includes('blade')) return 'ornate ceremonial staff';
-        if (low.includes('crossbow') || low.includes('weapon') || low.includes('gun') || low.includes('rifle')) return 'antique brass mechanical device';
-        if (low.includes('arrow') || low.includes('firing') || low.includes('shoot')) return 'swift beam of light';
-        if (low.includes('ambush') || low.includes('attack')) return 'dramatic standoff';
-        if (low.includes('burning')) return 'warm glowing';
-        return 'dramatic cinematic';
-      })
-      .replace(/血渍|鲜血|杀|放火箭|箭矢|复合重弩|重弩|步枪|开火|枪尖|兵器|战火/g, '古风影视器物与光影') +
-    ' (Stylized family-friendly Chinese historical ink-wash animation, no violence, no weapons, artistic cinema lighting.)'
+      .replace(
+        /\b(blood|bloody|bleeding|gore|kill|killing|murder|shoot|shooting|firing|firearm|gun|gunshot|rifle|tactical|assault|armed|holster|crossbow|weapon|weapons|spear|sword|blade|arrow|arrows|flaming arrows|explosion|explosive|ambush|attack|battlefield|burning)\b/gi,
+        (m) => {
+          const low = m.toLowerCase();
+          if (low.includes('blood')) return 'rainwater';
+          if (low.includes('spear') || low.includes('sword') || low.includes('blade')) return 'ornate ceremonial staff';
+          if (
+            low.includes('crossbow') ||
+            low.includes('weapon') ||
+            low.includes('gun') ||
+            low.includes('rifle') ||
+            low.includes('tactical') ||
+            low.includes('assault') ||
+            low.includes('armed') ||
+            low.includes('holster')
+          ) {
+            return 'antique brass lantern and historical cloak';
+          }
+          if (low.includes('arrow') || low.includes('firing') || low.includes('shoot')) return 'swift beam of light';
+          if (low.includes('ambush') || low.includes('attack')) return 'dramatic standoff';
+          if (low.includes('burning')) return 'warm glowing';
+          return 'dramatic cinematic';
+        },
+      )
+      .replace(/血渍|鲜血|杀气|杀|放火箭|箭矢|复合重弩|重弩|步枪|开火|枪尖|兵器|战火|持械|战术|突击|砍|刺/g, '古风影视器物与光影') +
+    ' (Stylized family-friendly Chinese Song Dynasty historical ink-wash drama animation, peaceful atmospheric cinema lighting, no violence, no weapons.)'
   );
 }
 
@@ -439,7 +471,7 @@ export async function invokeVeoVideoOrNull(input: {
   const key = resolveModelKey(profile);
   const baseUrl = resolveModelUrl(profile);
 
-  const runVideoOnce = async (promptToUse: string) =>
+  const runVideoOnce = async (promptToUse: string, skipStartFrame = false) =>
     trackedModelCall('shot_video', profile, async () => {
       const ai = isVertexProvider(profile.provider)
         ? new GoogleGenAI({
@@ -447,25 +479,31 @@ export async function invokeVeoVideoOrNull(input: {
             project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
             location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
           })
-        : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl, timeout: 180000 } } : { httpOptions: { timeout: 180000 } }) });
+        : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl, timeout: 120000 } } : { httpOptions: { timeout: 120000 } }) });
+
+      const useStartFrame = !skipStartFrame && input.startFrame ? input.startFrame : undefined;
 
       // Gemini Omni 1.1 / 1.2 Flash path via Interactions API (supported on Google AI Studio!)
       if (/omni/i.test(profile.model)) {
-        const omniInput = input.startFrame
+        const omniInput = useStartFrame
           ? [
               {
                 type: 'image' as const,
-                data: input.startFrame.bytes.toString('base64'),
-                mime_type: input.startFrame.mimeType,
+                data: useStartFrame.bytes.toString('base64'),
+                mime_type: useStartFrame.mimeType,
               },
               { type: 'text' as const, text: promptToUse },
             ]
           : promptToUse;
-        const result = await (ai as any).interactions.create({
-          model: profile.model,
-          input: omniInput,
-          response_format: { type: 'video', aspect_ratio: input.aspectRatio, resolution: '720p' },
-        });
+        const result = await withTimeout<any>(
+          (ai as any).interactions.create({
+            model: profile.model,
+            input: omniInput,
+            response_format: { type: 'video', aspect_ratio: input.aspectRatio, resolution: '720p' },
+          }),
+          120_000,
+          'GEMINI_OMNI_VIDEO',
+        );
         const outputBlock = Array.isArray(result?.outputs)
           ? result.outputs.find((o: any) => o?.type === 'video' && o?.data)
           : null;
@@ -482,30 +520,34 @@ export async function invokeVeoVideoOrNull(input: {
         };
       }
 
-      let operation = await (ai.models as any).generateVideos({
-        model: profile.model,
-        prompt: promptToUse,
-        ...(input.startFrame
-          ? {
-              image: {
-                imageBytes: input.startFrame.bytes.toString('base64'),
-                mimeType: input.startFrame.mimeType,
-              },
-            }
-          : {}),
-        config: {
-          aspectRatio: input.aspectRatio,
-          numberOfVideos: 1,
-          ...(input.endFrame
+      let operation = await withTimeout<any>(
+        (ai.models as any).generateVideos({
+          model: profile.model,
+          prompt: promptToUse,
+          ...(useStartFrame
             ? {
-                lastFrame: {
-                  imageBytes: input.endFrame.bytes.toString('base64'),
-                  mimeType: input.endFrame.mimeType,
+                image: {
+                  imageBytes: useStartFrame.bytes.toString('base64'),
+                  mimeType: useStartFrame.mimeType,
                 },
               }
             : {}),
-        },
-      });
+          config: {
+            aspectRatio: input.aspectRatio,
+            numberOfVideos: 1,
+            ...(input.endFrame && !skipStartFrame
+              ? {
+                  lastFrame: {
+                    imageBytes: input.endFrame.bytes.toString('base64'),
+                    mimeType: input.endFrame.mimeType,
+                  },
+                }
+              : {}),
+          },
+        }),
+        90_000,
+        'VEO_SUBMIT',
+      );
 
       const deadline = Date.now() + 180000;
       while (!operation.done && Date.now() < deadline) {
@@ -539,18 +581,31 @@ export async function invokeVeoVideoOrNull(input: {
     });
 
   try {
-    return await runVideoOnce(input.prompt);
+    return await runVideoOnce(input.prompt, false);
   } catch (err) {
     if (isSafetyBlockedError(err)) {
       try {
-        console.warn('[VideoGen] Safety filter hit, retrying with softened cinematic prompt...');
-        return await runVideoOnce(sanitizePromptForSafety(input.prompt));
+        console.warn('[VideoGen] Safety filter hit, retrying text-only with softened cinematic prompt...');
+        return await runVideoOnce(sanitizePromptForSafety(input.prompt), true);
       } catch (retryErr) {
         console.warn('[VideoGen] Safety retry fallback to 2.5D camera motion:', retryErr instanceof Error ? retryErr.message.slice(0, 160) : '');
         return null;
       }
     }
     const msg = err instanceof Error ? err.message : String(err || '');
+    if (/TIMEOUT|503|504|UNAVAILABLE|overloaded|ECONNRESET|fetch failed/i.test(msg)) {
+      try {
+        console.warn('[VideoGen] Transient timeout/503, retrying once after 2s:', msg.slice(0, 140));
+        await new Promise((r) => setTimeout(r, 2000));
+        return await runVideoOnce(input.prompt, false);
+      } catch (retryErr) {
+        console.warn(
+          '[VideoGen] Retry still timed out/failed, falling back to 2.5D camera motion:',
+          retryErr instanceof Error ? retryErr.message.slice(0, 160) : '',
+        );
+        return null;
+      }
+    }
     if (/\b(429|403|404)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED|only supported by the Gemini Enterprise/i.test(msg)) {
       console.warn('[VideoGen] Quota/endpoint fallback to 2.5D camera motion:', msg.slice(0, 200));
       return null;

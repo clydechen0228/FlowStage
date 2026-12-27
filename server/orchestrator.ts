@@ -1150,7 +1150,7 @@ Return JSON {"program": AnimationProgram}.`,
         comicEffect: activeShot.comicEffect,
         comicOverlayText: activeShot.comicOverlayText || (project.comicStyleMode ? activeShot.onScreenText : undefined),
       });
-      usedModel = `flowstage-camera-${activeShot.cameraMotion}${activeShot.comicEffect && activeShot.comicEffect !== 'none' ? `+${activeShot.comicEffect}` : ''} (Veo 未配置降级)`;
+      usedModel = `flowstage-camera-${activeShot.cameraMotion}${activeShot.comicEffect && activeShot.comicEffect !== 'none' ? `+${activeShot.comicEffect}` : ''} (AI 视频安全审核/超时降级 2.5D)`;
       sourceMode = 'local_studio';
     }
   } else {
@@ -1277,6 +1277,19 @@ export async function startBatchProduction(
         if (!shot) continue;
 
         try {
+          const isFullBatch = !(shotIndices && shotIndices.length > 0);
+          if (isFullBatch && shot.activeTakeArtifactId) {
+            const existingTake = await ensureMediaBytes(shot.activeTakeArtifactId);
+            if (existingTake && existingTake.record.sourceMode === 'live_ai') {
+              pushLog(
+                'ok',
+                `第 ${idx + 1} 镜已有云端 AI 视频（${existingTake.record.model || 'live_ai'}），自动保留跳过（如需重拍请点击单镜重生成）。`,
+              );
+              cur.completedShotIndices.push(idx);
+              cur.updatedAt = new Date().toISOString();
+              continue;
+            }
+          }
           const hasReadableKeyframe = shot.startFrameArtifactId
             ? Boolean(await ensureMediaBytes(shot.startFrameArtifactId))
             : false;
