@@ -1275,22 +1275,27 @@ export async function startBatchProduction(
         const shot = latestProj?.storyboard[idx];
         if (!shot) continue;
 
-        if (generateKeyframesFirst && shot.productionRoute !== 'motion_svg' && !shot.startFrameArtifactId) {
-          pushLog('info', `第 ${idx + 1} 镜：正在生成首帧参考图…`);
-          const kf = await generateShotKeyframe(projectId, idx, 'start');
+        try {
+          if (generateKeyframesFirst && shot.productionRoute !== 'motion_svg' && !shot.startFrameArtifactId) {
+            pushLog('info', `第 ${idx + 1} 镜：正在生成首帧参考图…`);
+            const kf = await generateShotKeyframe(projectId, idx, 'start');
+            pushLog(
+              kf.sourceMode === 'live_ai' ? 'ok' : 'warn',
+              `第 ${idx + 1} 镜首帧完成（引擎：${kf.model}${kf.sourceMode === 'local_studio' ? ' · 已平滑降级本地图板' : ''}）。`,
+            );
+          }
+          pushLog('info', `第 ${idx + 1} 镜：正在渲染动态视频 Take (.mp4)…`);
+          const takeRes = await generateShotVideoTake(projectId, idx);
           pushLog(
-            kf.sourceMode === 'live_ai' ? 'ok' : 'warn',
-            `第 ${idx + 1} 镜首帧完成（引擎：${kf.model}${kf.sourceMode === 'local_studio' ? ' · 免费版无生图额度或未配密钥，已平滑降级本地图板' : ''}）。`,
+            'ok',
+            `第 ${idx + 1} 镜动态视频已完成并归档（引擎：${takeRes.take.model}，时长 ${takeRes.take.durationSec}s）。`,
           );
+          cur.completedShotIndices.push(idx);
+          cur.updatedAt = new Date().toISOString();
+        } catch (shotErr) {
+          const msg = shotErr instanceof Error ? shotErr.message : 'SHOT_FAILED';
+          pushLog('warn', `第 ${idx + 1} 镜生成受阻已跳过（可修改提示词后单独重跑）：${msg.slice(0, 160)}`);
         }
-        pushLog('info', `第 ${idx + 1} 镜：正在渲染动态视频 Take (.mp4)…`);
-        const takeRes = await generateShotVideoTake(projectId, idx);
-        pushLog(
-          'ok',
-          `第 ${idx + 1} 镜动态视频已完成并归档（引擎：${takeRes.take.model}，时长 ${takeRes.take.durationSec}s）。`,
-        );
-        cur.completedShotIndices.push(idx);
-        cur.updatedAt = new Date().toISOString();
       }
       const fin = activeBatches.get(projectId);
       if (fin && fin.id === job.id) {

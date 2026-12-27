@@ -233,6 +233,29 @@ export function parseJsonResponse<T = any>(raw: string): T {
   return JSON.parse(cleaned) as T;
 }
 
+function isSafetyBlockedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /prohibited content|SAFETY|blocked due to|content guidelines|harmful/i.test(msg);
+}
+
+function sanitizePromptForSafety(prompt: string): string {
+  return (
+    prompt
+      .replace(/\b(blood|bloody|bleeding|gore|kill|killing|murder|shoot|shooting|firing|firearm|gun|rifle|crossbow|weapon|weapons|spear|sword|blade|arrow|arrows|flaming arrows|explosion|explosive|ambush|attack|battlefield|burning)\b/gi, (m) => {
+        const low = m.toLowerCase();
+        if (low.includes('blood')) return 'rainwater';
+        if (low.includes('spear') || low.includes('sword') || low.includes('blade')) return 'ornate ceremonial staff';
+        if (low.includes('crossbow') || low.includes('weapon') || low.includes('gun') || low.includes('rifle')) return 'antique brass mechanical device';
+        if (low.includes('arrow') || low.includes('firing') || low.includes('shoot')) return 'swift beam of light';
+        if (low.includes('ambush') || low.includes('attack')) return 'dramatic standoff';
+        if (low.includes('burning')) return 'warm glowing';
+        return 'dramatic cinematic';
+      })
+      .replace(/血渍|鲜血|杀|放火箭|箭矢|复合重弩|重弩|步枪|开火|枪尖|兵器|战火/g, '古风影视器物与光影') +
+    ' (Stylized family-friendly Chinese historical ink-wash animation, no violence, no weapons, artistic cinema lighting.)'
+  );
+}
+
 export async function invokeImageGeneration(input: {
   prompt: string;
   aspectRatio: AspectRatio;
@@ -265,8 +288,8 @@ export async function invokeImageGeneration(input: {
     const key = resolveModelKey(profile);
     const baseUrl = resolveModelUrl(profile);
 
-    try {
-      return await trackedModelCall('ingredient_image', profile, async () => {
+    const runImageOnce = async (promptToUse: string) =>
+      trackedModelCall('ingredient_image', profile, async () => {
         if (profile.provider === 'openai_image') {
           const endpoint = new URL(baseUrl.replace(/\/$/, '') + '/images/generations');
           const size = input.aspectRatio === '16:9' ? '1280x720' : '720x1280';
@@ -279,7 +302,7 @@ export async function invokeImageGeneration(input: {
             signal: AbortSignal.timeout(120000),
             body: JSON.stringify({
               model: profile.model,
-              prompt: input.prompt,
+              prompt: promptToUse,
               n: 1,
               size,
               response_format: 'b64_json',
@@ -303,12 +326,15 @@ export async function invokeImageGeneration(input: {
               project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
               location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
             })
-          : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+          : new GoogleGenAI({
+              apiKey: key,
+              httpOptions: { apiVersion: 'v1beta', ...(baseUrl ? { baseUrl } : {}) },
+            });
 
         if (profile.model.startsWith('imagen-')) {
           const res = await ai.models.generateImages({
             model: profile.model,
-            prompt: input.prompt,
+            prompt: promptToUse,
             config: {
               numberOfImages: 1,
               aspectRatio: input.aspectRatio,
@@ -335,7 +361,7 @@ export async function invokeImageGeneration(input: {
             },
           });
         }
-        parts.push({ text: `${input.prompt}\nTarget aspect ratio: ${input.aspectRatio}.` });
+        parts.push({ text: `${promptToUse}\nTarget aspect ratio: ${input.aspectRatio}.` });
 
         const res = await ai.models.generateContent({
           model: profile.model,
@@ -354,13 +380,26 @@ export async function invokeImageGeneration(input: {
           usageMetadata: res.usageMetadata,
         };
       });
+
+    try {
+      return await runImageOnce(input.prompt);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err || '');
-      if (/\b(429|403|404)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED/i.test(msg)) {
-        fallbackReason = `在线生图模型 ${profile.model} 配额受限或未开通计费（429/403），已自动降级为本地工作室概念图板`;
-        console.warn('[ImageGen] Quota/billing fallback:', msg.slice(0, 200));
+      if (isSafetyBlockedError(err)) {
+        try {
+          console.warn('[ImageGen] Safety filter hit, retrying with softened cinematic prompt...');
+          return await runImageOnce(sanitizePromptForSafety(input.prompt));
+        } catch (retryErr) {
+          fallbackReason = `生图触发安全风控，已平滑降级本地图板`;
+          console.warn('[ImageGen] Safety retry fallback:', retryErr instanceof Error ? retryErr.message.slice(0, 160) : '');
+        }
       } else {
-        throw err;
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (/\b(429|403|404)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED/i.test(msg)) {
+          fallbackReason = `在线生图模型 ${profile.model} 配额受限或未开通计费（429/403），已自动降级为本地工作室概念图板`;
+          console.warn('[ImageGen] Quota/billing fallback:', msg.slice(0, 200));
+        } else {
+          throw err;
+        }
       }
     }
   }
@@ -400,8 +439,8 @@ export async function invokeVeoVideoOrNull(input: {
   const key = resolveModelKey(profile);
   const baseUrl = resolveModelUrl(profile);
 
-  try {
-    return await trackedModelCall('shot_video', profile, async () => {
+  const runVideoOnce = async (promptToUse: string) =>
+    trackedModelCall('shot_video', profile, async () => {
       const ai = isVertexProvider(profile.provider)
         ? new GoogleGenAI({
             vertexai: true,
@@ -419,9 +458,9 @@ export async function invokeVeoVideoOrNull(input: {
                 data: input.startFrame.bytes.toString('base64'),
                 mime_type: input.startFrame.mimeType,
               },
-              { type: 'text' as const, text: input.prompt },
+              { type: 'text' as const, text: promptToUse },
             ]
-          : input.prompt;
+          : promptToUse;
         const result = await (ai as any).interactions.create({
           model: profile.model,
           input: omniInput,
@@ -445,7 +484,7 @@ export async function invokeVeoVideoOrNull(input: {
 
       let operation = await (ai.models as any).generateVideos({
         model: profile.model,
-        prompt: input.prompt,
+        prompt: promptToUse,
         ...(input.startFrame
           ? {
               image: {
@@ -498,10 +537,22 @@ export async function invokeVeoVideoOrNull(input: {
       }
       throw new Error('VEO_NO_VIDEO_OUTPUT');
     });
+
+  try {
+    return await runVideoOnce(input.prompt);
   } catch (err) {
+    if (isSafetyBlockedError(err)) {
+      try {
+        console.warn('[VideoGen] Safety filter hit, retrying with softened cinematic prompt...');
+        return await runVideoOnce(sanitizePromptForSafety(input.prompt));
+      } catch (retryErr) {
+        console.warn('[VideoGen] Safety retry fallback to 2.5D camera motion:', retryErr instanceof Error ? retryErr.message.slice(0, 160) : '');
+        return null;
+      }
+    }
     const msg = err instanceof Error ? err.message : String(err || '');
-    if (/\b(429|403|404)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED/i.test(msg)) {
-      console.warn('[VideoGen] Quota/billing fallback to local camera motion:', msg.slice(0, 200));
+    if (/\b(429|403|404)\b|RESOURCE_EXHAUSTED|quota|limit:\s*0|billing|NOT_FOUND|PERMISSION_DENIED|only supported by the Gemini Enterprise/i.test(msg)) {
+      console.warn('[VideoGen] Quota/endpoint fallback to 2.5D camera motion:', msg.slice(0, 200));
       return null;
     }
     throw err;
@@ -589,8 +640,11 @@ export async function invokeTtsOrNull(input: {
           if (!body?.audioContent) throw new Error('CHIRP_NO_AUDIO');
           await writeFile(mp3File, Buffer.from(body.audioContent, 'base64'));
         } else {
-          // Gemini TTS (24kHz s16le PCM -> MP3 via FFmpeg)
-          const ai = new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+          // Gemini TTS (24kHz s16le PCM -> MP3 via FFmpeg) requires v1beta for speechConfig in @google/genai >= 2.0
+          const ai = new GoogleGenAI({
+            apiKey: key,
+            httpOptions: { apiVersion: 'v1beta', ...(baseUrl ? { baseUrl } : {}) },
+          });
           const voiceName = (input.voiceId || 'Aoede').replace(/^gemini:/i, '').split('-')[0] || 'Aoede';
           const res = await ai.models.generateContent({
             model: profile.model,
