@@ -331,7 +331,35 @@ export async function invokeVeoVideoOrNull(input: {
           project: profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '',
           location: profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1',
         })
-      : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl } } : {}) });
+      : new GoogleGenAI({ apiKey: key, ...(baseUrl ? { httpOptions: { baseUrl, timeout: 180000 } } : { httpOptions: { timeout: 180000 } }) });
+
+    // Scentora Gemini Omni 1.1 Flash path via interactions.create
+    if (/omni/i.test(profile.model)) {
+      const omniInput = input.startFrame
+        ? [
+            {
+              type: 'image' as const,
+              data: input.startFrame.bytes.toString('base64'),
+              mime_type: input.startFrame.mimeType,
+            },
+            { type: 'text' as const, text: input.prompt },
+          ]
+        : input.prompt;
+      const result = await (ai as any).interactions.create({
+        model: profile.model,
+        input: omniInput,
+        response_format: { type: 'video', aspect_ratio: input.aspectRatio, resolution: '720p' },
+      });
+      const encoded = result?.output_video?.data;
+      if (result?.status !== 'completed' || !encoded) {
+        throw Object.assign(new Error('GEMINI_OMNI_NO_VIDEO'), { code: 'GEMINI_OMNI_NO_VIDEO' });
+      }
+      return {
+        bytes: Buffer.from(encoded, 'base64'),
+        model: profile.model,
+        sourceMode: 'live_ai' as const,
+      };
+    }
 
     let operation = await (ai.models as any).generateVideos({
       model: profile.model,
@@ -492,14 +520,24 @@ export async function invokeMusicGeneration(input: {
   prompt: string;
   mood: MusicMoodId;
   durationSec: number;
+  lengthMode?: 'clip' | 'full';
   preferProcedural?: boolean;
-}): Promise<{ bytes: Buffer; durationSec: number; model: string; sourceMode: 'live_ai' | 'local_studio' }> {
-  const profile = getSelectedProfile('music_score');
+}): Promise<{
+  bytes: Buffer;
+  durationSec: number;
+  lyrics?: string;
+  model: string;
+  sourceMode: 'live_ai' | 'local_studio';
+}> {
+  const feature: ModelFeature = input.lengthMode === 'full' ? 'music_long' : 'music_score';
+  const profile = getSelectedProfile(feature);
 
   if (!input.preferProcedural && hasLiveCredentials(profile)) {
     const key = resolveModelKey(profile);
+    const baseUrl = resolveModelUrl(profile);
+
     if (isVertexProvider(profile.provider) && key) {
-      return trackedModelCall('music_score', profile, async () => {
+      return trackedModelCall(feature, profile, async () => {
         const project = profile.gcpProject || process.env.GOOGLE_CLOUD_PROJECT || '';
         const location = profile.gcpLocation || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
         const url = `https://${location}-aiplatform.googleapis.com/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(profile.model)}:predict`;
@@ -530,6 +568,44 @@ export async function invokeMusicGeneration(input: {
           return {
             bytes: await readFile(out),
             durationSec,
+            model: profile.model,
+            sourceMode: 'live_ai' as const,
+          };
+        } finally {
+          await rm(work, { recursive: true, force: true });
+        }
+      });
+    }
+
+    // Scentora AI Studio Lyria 3 Clip (lyria-3-clip-preview) & Lyria 3.5 (lyria-3.5) via interactions.create
+    if (profile.provider === 'lyria_music' && key) {
+      return trackedModelCall(feature, profile, async () => {
+        const ai = new GoogleGenAI({
+          apiKey: key,
+          httpOptions: {
+            timeout: input.lengthMode === 'full' ? 300_000 : 120_000,
+            ...(baseUrl ? { baseUrl } : {}),
+          },
+        });
+        const response = await (ai as any).interactions.create({
+          model: profile.model,
+          input: input.prompt,
+        });
+        const encoded = response?.output_audio?.data;
+        if (response?.status !== 'completed' || !encoded) {
+          throw Object.assign(new Error('GEMINI_MUSIC_NO_AUDIO'), { code: 'GEMINI_MUSIC_NO_AUDIO' });
+        }
+        const bytes = Buffer.from(encoded, 'base64');
+        const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-lyria3-'));
+        try {
+          const mp3Path = path.join(work, 'lyria.mp3');
+          await writeFile(mp3Path, bytes);
+          const durationSec = await probeMediaDuration(mp3Path);
+          const lyrics = typeof response.output_text === 'string' ? response.output_text.trim().slice(0, 4000) : '';
+          return {
+            bytes,
+            durationSec,
+            lyrics: lyrics || undefined,
             model: profile.model,
             sourceMode: 'live_ai' as const,
           };

@@ -125,6 +125,11 @@ export interface AudioProduction {
   srtSubtitles?: string;
   musicMode: 'lyria' | 'procedural';
   musicMood: MusicMoodId;
+  musicVocalMode?: 'instrumental' | 'song';
+  musicStyleId?: import('./musicStyle').MusicStyleId;
+  musicEnergy?: import('./musicStyle').MusicEnergy;
+  musicLengthMode?: 'clip' | 'full';
+  musicLyrics?: string;
   musicPrompt: string;
   musicArtifactId?: string;
   musicSourceMode?: 'live_ai' | 'local_studio' | 'uploaded';

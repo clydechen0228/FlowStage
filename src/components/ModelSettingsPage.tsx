@@ -362,7 +362,7 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
           {(
             [
               ['connections', '1. 模型连接与密钥'],
-              ['bindings', '2. 制片功能接线 (10项)'],
+              ['bindings', '2. 制片功能接线 (11项)'],
               ['skills', '3. 创作 Skill 库'],
               ['statistics', '4. 调用统计与成本'],
               ['mcp', '5. MCP Server 与外部工具'],

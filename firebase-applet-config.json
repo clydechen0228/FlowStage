@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyAcudMcy8XSFr8hCB_y8xT69KYZASic9kg",
+  "appId": "1:104099020909:web:e6d115b48950e392c97f64",
+  "authDomain": "rising-micron-p8spf.firebaseapp.com",
+  "messagingSenderId": "104099020909",
+  "projectId": "rising-micron-p8spf",
+  "projectNumber": "104099020909",
+  "storageBucket": "rising-micron-p8spf.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "flowstage-db"
+}

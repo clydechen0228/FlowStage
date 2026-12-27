@@ -1,0 +1,37 @@
+{
+  "entities": {
+    "StudioConfigDoc": {
+      "title": "Studio Configuration Document",
+      "description": "Server-managed model configuration, AES-256-GCM encrypted provider secrets, and Creative Skills stored in Firestore Enterprise",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number", "description": "Optimistic concurrency version number" },
+        "payload": { "type": "string", "description": "Serialized configuration or encrypted credential map", "maxLength": 200000 }
+      },
+      "required": ["payload"]
+    },
+    "StudioProjectDoc": {
+      "title": "Studio Film Project",
+      "description": "Persisted FlowStage screenplay, director conception, storyboard, audio settings, and run manifest ledger",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique project identifier", "maxLength": 100 },
+        "title": { "type": "string", "description": "Film title", "maxLength": 160 },
+        "ownerId": { "type": "string", "description": "Optional Firebase Auth UID of creator", "maxLength": 128 },
+        "payload": { "type": "string", "description": "Serialized StudioProject JSON", "maxLength": 500000 },
+        "updatedAt": { "type": "string", "description": "ISO-8601 timestamp", "maxLength": 64 }
+      },
+      "required": ["id", "title", "payload", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/studio_config/{docId}": {
+      "schema": "StudioConfigDoc",
+      "description": "Server-only configuration and AES-256-GCM encrypted model secrets (denied to direct browser access)"
+    },
+    "/projects/{projectId}": {
+      "schema": "StudioProjectDoc",
+      "description": "Server-managed FlowStage video production projects synced with SQLite runtime cache"
+    }
+  }
+}

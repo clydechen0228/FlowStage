@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Clapperboard, Cpu, Film, Layers, PenTool, Plus, Sparkles, XCircle } from 'lucide-react';
+import { Clapperboard, Cpu, Film, Layers, LogIn, LogOut, PenTool, Plus, Sparkles, XCircle } from 'lucide-react';
 import { apiRequest } from './api';
+import { auth, onAuthStateChanged, signInWithGoogle, signOutStudio, type User } from './firebaseClient';
 import type { AspectRatio, BatchJobState, MediaArtifactRecord, StudioProject } from './sharedProxy';
 import { ScreenwriterStage } from './components/ScreenwriterStage';
 import { DirectorStage } from './components/DirectorStage';
@@ -18,6 +19,7 @@ function readHashStage(): StageId {
 
 export const App: React.FC = () => {
   const [stage, setStageState] = useState<StageId>(() => readHashStage());
+  const [user, setUser] = useState<User | null>(null);
   const setStage = useCallback((next: StageId) => {
     setStageState(next);
     window.history.replaceState(null, '', `#${next}`);
@@ -25,7 +27,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onHash = () => setStageState(readHashStage());
     window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    const unsubAuth = onAuthStateChanged(auth, (u) => setUser(u));
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      unsubAuth();
+    };
   }, []);
   const [projects, setProjects] = useState<Array<{ id: string; title: string; aspectRatio: AspectRatio }>>([]);
   const [project, setProject] = useState<StudioProject | null>(null);
@@ -223,6 +229,28 @@ export const App: React.FC = () => {
             <Cpu size={14} color="var(--accent-amber)" />
             大模型与 Skill 设置
           </button>
+          {user ? (
+            <button
+              id="btn-sign-out"
+              type="button"
+              className="btn btn-ghost btn-sm"
+              title={user.email || ''}
+              onClick={() => void signOutStudio()}
+            >
+              <LogOut size={13} />
+              {user.displayName?.split(' ')[0] || '已登录'}
+            </button>
+          ) : (
+            <button
+              id="btn-google-signin"
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void signInWithGoogle().catch((e) => setError((e as Error).message))}
+            >
+              <LogIn size={13} />
+              Sign in with Google
+            </button>
+          )}
         </nav>
       </header>
 

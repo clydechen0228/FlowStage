@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { db, listProjectArtifacts, readMediaBytes, saveMediaArtifact } from './db';
+import { cloudReadCollection, cloudWriteDoc } from './cloudStore';
 import { readCreativeSkills } from './modelService';
+import { buildLyriaMusicPrompt } from '../shared/musicStyle';
 import {
   invokeImageGeneration,
   invokeMusicGeneration,
@@ -303,7 +305,38 @@ export function saveProject(project: StudioProject): StudioProject {
        payload = excluded.payload,
        updated_at = excluded.updated_at`,
   ).run(next.id, next.title, JSON.stringify(next), next.createdAt, next.updatedAt);
+  void cloudWriteDoc('projects', next.id, {
+    id: next.id,
+    title: next.title,
+    payload: JSON.stringify(next),
+    updatedAt: next.updatedAt,
+  });
   return next;
+}
+
+export async function hydrateProjectsFromCloud(): Promise<void> {
+  const docs = await cloudReadCollection('projects');
+  if (!docs.length) return;
+  const stmt = db.prepare(
+    `INSERT INTO studio_projects (id, title, payload, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       title = excluded.title,
+       payload = excluded.payload,
+       updated_at = excluded.updated_at`,
+  );
+  for (const { data } of docs) {
+    if (typeof data.payload === 'string') {
+      try {
+        const p = JSON.parse(data.payload) as StudioProject;
+        if (p?.id && p?.title) {
+          stmt.run(p.id, p.title, JSON.stringify(p), p.createdAt || new Date().toISOString(), p.updatedAt || new Date().toISOString());
+        }
+      } catch {
+        // Ignore malformed cloud project doc
+      }
+    }
+  }
 }
 
 export function createNewProject(input: {
@@ -1227,39 +1260,69 @@ export async function generateProjectScore(projectId: string): Promise<{
   project: StudioProject;
   artifactId: string;
   durationSec: number;
+  lyrics?: string;
   sourceMode: 'live_ai' | 'local_studio';
 }> {
   const project = getProject(projectId);
   if (!project) throw new Error('PROJECT_NOT_FOUND');
 
   const totalSec = Math.max(10, project.storyboard.reduce((acc, s) => acc + s.durationSec, 0) || project.targetDurationSec);
+  const vocalMode = project.audio.musicVocalMode || 'instrumental';
+  const styleId = project.audio.musicStyleId || 'cinematic';
+  const energy = project.audio.musicEnergy || 'slow';
+  const lengthMode = project.audio.musicLengthMode || 'clip';
+
+  const theme = [
+    project.title,
+    project.screenplay.logline,
+    project.conception.visualStyle,
+    project.conception.musicDirection,
+    project.audio.musicPrompt,
+  ]
+    .filter(Boolean)
+    .join('；')
+    .slice(0, 500);
+
+  const compiledPrompt = buildLyriaMusicPrompt({
+    vocalMode,
+    styleId,
+    energy,
+    theme,
+    lengthMode,
+    targetSeconds: totalSec,
+  });
+
   const res = await invokeMusicGeneration({
-    prompt: `${project.audio.musicPrompt}. Film: ${project.title}, style: ${project.conception.musicDirection}`,
+    prompt: compiledPrompt,
     mood: project.audio.musicMood,
     durationSec: totalSec,
+    lengthMode,
     preferProcedural: project.audio.musicMode === 'procedural',
   });
 
   const artifact = saveMediaArtifact({
     projectId,
     kind: 'audio',
-    title: `原创电影配乐 (${project.audio.musicMood} · ${res.durationSec}s)`,
+    title: `原创${vocalMode === 'song' ? '中文歌曲' : '电影配乐'} (${styleId} · ${res.durationSec}s)`,
     mimeType: 'audio/mpeg',
     bytes: res.bytes,
     durationSec: res.durationSec,
     sourceMode: res.sourceMode,
     model: res.model,
+    metadata: { vocalMode, styleId, energy, lengthMode, lyrics: res.lyrics },
   });
 
   project.audio.musicArtifactId = artifact.id;
   project.audio.musicSourceMode = res.sourceMode;
   project.audio.musicModel = res.model;
   project.audio.measuredMusicSec = res.durationSec;
+  project.audio.musicLyrics = res.lyrics;
 
   return {
     project: saveProject(project),
     artifactId: artifact.id,
     durationSec: res.durationSec,
+    lyrics: res.lyrics,
     sourceMode: res.sourceMode,
   };
 }

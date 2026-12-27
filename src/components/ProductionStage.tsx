@@ -15,8 +15,14 @@ import {
 } from 'lucide-react';
 import {
   CAMERA_CONTROLS,
+  musicEnergies,
+  musicStyles,
   type BatchJobState,
+  type MusicEnergy,
+  type MusicLengthMode,
   type MusicMoodId,
+  type MusicStyleId,
+  type MusicVocalMode,
   type ProductionRoute,
   type StudioProject,
 } from '../sharedProxy';
@@ -460,10 +466,10 @@ export const ProductionStage: React.FC<{
             <div>
               <h3 className="section-title">
                 <Music size={17} color="var(--accent-amber)" />
-                声音工坊 A2 · 原创电影配乐 (Lyria & 合成器)
+                声音工坊 A2 · 原创电影配乐与中文歌曲 (Lyria 3 / 3.5 &amp; 合成器)
               </h3>
               <p className="section-desc">
-                支持调用 Google Lyria 生成整首原创配乐，或使用内置四情绪确定性电影配乐合成器即时生成无版权立体声配乐。
+                支持调用 Google AI Studio Lyria 3 Clip（30 秒）/ Lyria 3.5（整首歌曲）与 Vertex AI Lyria 2，可生成纯音乐或带中文演唱歌词的原创配乐；未配密钥时回退内置立体声合成器。
               </p>
             </div>
 
@@ -475,12 +481,68 @@ export const ProductionStage: React.FC<{
                   value={project.audio.musicMode}
                   onChange={(e) => updateAudio({ musicMode: e.target.value as 'lyria' | 'procedural' })}
                 >
-                  <option value="lyria">Google Lyria 优先 (未配密钥自动回退)</option>
+                  <option value="lyria">Google Lyria 3 / 3.5 优先 (未配密钥自动回退)</option>
                   <option value="procedural">内置确定性电影配乐合成器 (零延迟)</option>
                 </select>
               </label>
               <label className="field-label">
-                音乐调性情绪 (Mood)
+                人声 / 纯音乐模式
+                <select
+                  className="select"
+                  value={project.audio.musicVocalMode || 'instrumental'}
+                  onChange={(e) => updateAudio({ musicVocalMode: e.target.value as MusicVocalMode })}
+                >
+                  <option value="instrumental">背景纯音乐 (适合搭配口播旁白)</option>
+                  <option value="song">带中文歌词的原创歌曲 (Lyria 演唱)</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="grid-3">
+              <label className="field-label">
+                音乐风格 (9种)
+                <select
+                  className="select"
+                  value={project.audio.musicStyleId || 'cinematic'}
+                  onChange={(e) => updateAudio({ musicStyleId: e.target.value as MusicStyleId })}
+                >
+                  {musicStyles.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field-label">
+                节奏强度
+                <select
+                  className="select"
+                  value={project.audio.musicEnergy || 'slow'}
+                  onChange={(e) => updateAudio({ musicEnergy: e.target.value as MusicEnergy })}
+                >
+                  {Object.entries(musicEnergies).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field-label">
+                作品长度
+                <select
+                  className="select"
+                  value={project.audio.musicLengthMode || 'clip'}
+                  onChange={(e) => updateAudio({ musicLengthMode: e.target.value as MusicLengthMode })}
+                >
+                  <option value="clip">30 秒试做片段 (Lyria 3 Clip)</option>
+                  <option value="full">整首完整曲目 (Lyria 3.5)</option>
+                </select>
+              </label>
+            </div>
+
+            {project.audio.musicMode === 'procedural' && (
+              <label className="field-label">
+                本地合成器调性情绪 (Mood)
                 <select
                   className="select"
                   value={project.audio.musicMood}
@@ -492,10 +554,10 @@ export const ProductionStage: React.FC<{
                   <option value="ambient432">432Hz 纯净空间泛音 Ambient</option>
                 </select>
               </label>
-            </div>
+            )}
 
             <label className="field-label">
-              Lyria 音乐创作提示词
+              Lyria 补充意象与编曲提示词
               <input
                 className="input"
                 value={project.audio.musicPrompt}
@@ -511,7 +573,7 @@ export const ProductionStage: React.FC<{
               onClick={() => void onGenerateScore()}
             >
               <Music size={14} />
-              生成并归档原创配乐
+              生成并归档原创{project.audio.musicVocalMode === 'song' ? '中文歌曲' : '电影配乐'}
             </button>
 
             {project.audio.musicArtifactId && (
@@ -526,6 +588,16 @@ export const ProductionStage: React.FC<{
                   </span>
                 </div>
                 <audio controls src={`/api/media/${project.audio.musicArtifactId}`} style={{ width: '100%' }} />
+                {project.audio.musicLyrics && (
+                  <details>
+                    <summary style={{ fontSize: 12, color: 'var(--accent-amber)', cursor: 'pointer' }}>
+                      查看 Lyria 创作的歌词
+                    </summary>
+                    <p style={{ marginTop: 6, fontSize: 12, whiteSpace: 'pre-wrap', color: 'var(--text-secondary)' }}>
+                      {project.audio.musicLyrics}
+                    </p>
+                  </details>
+                )}
               </div>
             )}
           </section>

@@ -2,12 +2,14 @@ import express from 'express';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { db, listProjectArtifacts, readMediaBytes, saveMediaArtifact } from './db';
+import { isCloudPersistenceActive } from './cloudStore';
 import {
   checkProfileConnection,
   clearProfileCredential,
   connectionHash,
   getConfigurationHistory,
   getModelStatistics,
+  hydrateModelsAndSkillsFromCloud,
   modelCredentialMeta,
   readCreativeSkills,
   readModelConfiguration,
@@ -28,6 +30,7 @@ import {
   generateShotVideoTake,
   getBatchStatus,
   getProject,
+  hydrateProjectsFromCloud,
   listProjects,
   restoreStoryboardFromRun,
   runContinuityReview,
@@ -54,6 +57,7 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     studio: 'FlowStage',
+    cloudPersistence: isCloudPersistenceActive(),
     modelConfigVersion: version,
     profileCount: configuration.profiles.length,
     mcp: MCP_SERVER_INFO,
@@ -456,8 +460,12 @@ const port = Number(process.env.PORT || 8080);
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
 if (process.env.NODE_ENV !== 'test') {
-  ensureSeedProject();
-  app.listen(port, host, () => {
-    console.log(`FlowStage Studio Server listening at http://localhost:${port}`);
-  });
+  Promise.all([hydrateModelsAndSkillsFromCloud(), hydrateProjectsFromCloud()])
+    .catch((err) => console.warn('[CloudStore] Startup hydrate skipped:', err instanceof Error ? err.message : String(err)))
+    .finally(() => {
+      ensureSeedProject();
+      app.listen(port, host, () => {
+        console.log(`FlowStage Studio Server listening at http://localhost:${port}`);
+      });
+    });
 }

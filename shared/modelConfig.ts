@@ -55,10 +55,11 @@ export const modelFeatures = [
   ['shot_art_design', '制作台 · 单镜美术指导与 Veo 提示词精修', 'text'],
   ['motion_graphics_code', '制作台 · 可编程矢量动态图形 (SVG/JSX 帧表达式)', 'text'],
   ['continuity_review', '审片台 · 跨镜头连续性与修订诊断', 'text'],
-  ['ingredient_image', '制作台 · Flow Ingredients 角色设定与首尾关键帧', 'image'],
-  ['shot_video', '制作台 · 动态视频镜头生成 (Veo 3.1 / Omni)', 'video'],
-  ['voice_narration', '声音工坊 · 连续口播与对白配音 (TTS / Chirp 3)', 'tts'],
-  ['music_score', '声音工坊 · 原创电影配乐与歌曲 (Lyria)', 'music'],
+  ['ingredient_image', '制作台 · Flow Ingredients 角色设定与首尾关键帧 (Nano Banana / Imagen)', 'image'],
+  ['shot_video', '制作台 · 动态视频镜头生成 (Veo 3.1 / Gemini Omni 1.1)', 'video'],
+  ['voice_narration', '声音工坊 · 连续口播与对白配音 (Gemini TTS / Chirp 3)', 'tts'],
+  ['music_score', '声音工坊 · 30秒电影配乐/歌曲 (Lyria 3 Clip / Lyria 2)', 'music'],
+  ['music_long', '声音工坊 · 整首原创歌曲与配乐 (Lyria 3.5)', 'music'],
 ] as const;
 
 export type ModelFeature = (typeof modelFeatures)[number][0];

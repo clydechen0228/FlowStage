@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { db } from './db';
+import { cloudReadCollection, cloudWriteDoc } from './cloudStore';
 import {
   isOpenAiCompatProvider,
   isVertexProvider,
@@ -118,58 +119,66 @@ export function defaultModelConfiguration(): ModelConfiguration {
 
   const profiles: ModelProfile[] = [
     make('gemini-pro-studio', 'Gemini 2.5 Pro · 编剧与导演 (AI Studio)', 'gemini_text', 'gemini-2.5-pro', 'GEMINI_API_KEY', '', {
-      fallbackId: 'deepseek-compat',
+      fallbackId: 'glm-compat',
     }),
     make('gemini-flash-studio', 'Gemini 2.5 Flash · 高速编排 (AI Studio)', 'gemini_text', 'gemini-2.5-flash', 'GEMINI_API_KEY', '', {
-      fallbackId: 'deepseek-compat',
+      fallbackId: 'glm-compat',
+    }),
+    make('scentora-gemini-text', 'Scentora · Gemini 3.8 Flash (AI Studio)', 'gemini_text', 'gemini-3.8-flash', 'GEMINI_API_KEY', '', {
+      fallbackId: 'glm-compat',
+    }),
+    make('scentora-gemini-lite', 'Scentora · Gemini 3.1 Flash Lite (AI Studio)', 'gemini_text', 'gemini-3.1-flash-lite', 'GEMINI_API_KEY', '', {
+      fallbackId: 'glm-compat',
     }),
     make('vertex-gemini-pro', 'Vertex AI · Gemini 2.5 Pro (GCP)', 'vertex_text', 'gemini-2.5-pro', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
     }),
+    make('glm-compat', 'Scentora · GLM / OpenAI 兼容网关', 'openai_text', e.GLM_MODEL || 'deepseek-v4.1-flash-1017', 'GLM_API_KEY', 'GLM_BASE_URL', {
+      currency: 'CNY',
+    }),
     make(
       'deepseek-compat',
-      'DeepSeek / OpenAI 兼容文本网关',
+      'Scentora · DeepSeek 文本网关',
       'openai_text',
-      'deepseek-chat',
+      e.DEEPSEEK_MODEL || 'deepseek-chat',
       'DEEPSEEK_API_KEY',
       'DEEPSEEK_BASE_URL',
       { currency: 'CNY' },
     ),
-    make('glm-compat', '智谱 GLM / OpenAI 兼容网关', 'openai_text', 'glm-4-plus', 'GLM_API_KEY', 'GLM_BASE_URL', {
-      currency: 'CNY',
-    }),
     make(
       'nanobanana-studio',
-      'Nano Banana · Flow Ingredients 生图 (AI Studio)',
+      'Scentora · Nano Banana 2 Lite 生图 (AI Studio)',
       'gemini_image',
-      'gemini-2.5-flash-image-preview',
+      e.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image',
       'GEMINI_IMAGE_API_KEY',
     ),
-    make('vertex-imagen4', 'Vertex AI · Imagen 4 / Nano Banana (GCP)', 'vertex_image', 'imagen-4.0-generate-001', 'VERTEX_ACCESS_TOKEN', '', {
+    make('vertex-imagen4', 'Vertex AI · Imagen 4 (GCP)', 'vertex_image', 'imagen-4.0-generate-001', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
     }),
     make(
       'qwen-image-local',
-      'Qwen-Image-2.1 / OpenAI 兼容生图',
+      'Scentora · Qwen-Image-2.1 (vLLM / OpenAI 兼容生图)',
       'openai_image',
-      'Qwen/Qwen-Image-2.1',
+      e.QWEN_IMAGE_MODEL || 'Qwen/Qwen-Image-2.1',
       'QWEN_IMAGE_API_KEY',
       'QWEN_IMAGE_BASE_URL',
       { currency: 'CNY' },
     ),
     make('veo31-studio', 'Google Flow · Veo 3.1 动态视频 (AI Studio)', 'veo_video', 'veo-3.1-generate-preview', 'GEMINI_VIDEO_API_KEY'),
+    make('scentora-gemini-omni', 'Scentora · Gemini Omni 1.1 Flash 动态镜头 (AI Studio)', 'veo_video', e.GEMINI_OMNI_MODEL || 'gemini-omni-1.1-flash', 'GEMINI_VIDEO_API_KEY'),
     make('vertex-veo31', 'Vertex AI · Veo 3.1 电影视频 (GCP)', 'vertex_veo', 'veo-3.1-generate-001', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
     }),
-    make('gemini-tts-studio', 'Gemini 2.5 Flash TTS · 自然配音 (AI Studio)', 'gemini_tts', 'gemini-2.5-flash-preview-tts', 'GEMINI_TTS_API_KEY'),
+    make('gemini-tts-studio', 'Scentora · Gemini 2.5 Flash TTS 自然配音 (AI Studio)', 'gemini_tts', 'gemini-2.5-flash-preview-tts', 'GEMINI_TTS_API_KEY'),
     make('vertex-chirp3', 'Google Cloud · Chirp 3 HD 电影旁白 (GCP)', 'vertex_tts', 'cmn-CN-Chirp3-HD-Aoede', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
     }),
-    make('lyria-studio', 'Google Lyria · 原创电影配乐 (AI Studio)', 'lyria_music', 'lyria-002', 'GEMINI_MUSIC_API_KEY'),
+    make('lyria-studio', 'Scentora · Lyria 3 Clip 30秒配乐/歌曲 (AI Studio)', 'lyria_music', e.GEMINI_MUSIC_MODEL || 'lyria-3-clip-preview', 'GEMINI_MUSIC_API_KEY'),
+    make('scentora-lyria-full', 'Scentora · Lyria 3.5 整首歌曲/配乐 (AI Studio)', 'lyria_music', e.GEMINI_MUSIC_LONG_MODEL || 'lyria-3.5', 'GEMINI_MUSIC_API_KEY'),
     make('vertex-lyria2', 'Vertex AI · Lyria 2 原创配乐 (GCP)', 'vertex_lyria', 'lyria-002', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
@@ -188,6 +197,7 @@ export function defaultModelConfiguration(): ModelConfiguration {
     shot_video: useVertex ? 'vertex-veo31' : 'veo31-studio',
     voice_narration: useVertex ? 'vertex-chirp3' : 'gemini-tts-studio',
     music_score: useVertex ? 'vertex-lyria2' : 'lyria-studio',
+    music_long: useVertex ? 'vertex-lyria2' : 'scentora-lyria-full',
   };
 
   return {
@@ -268,7 +278,11 @@ export function readModelConfiguration(): { version: number; configuration: Mode
     );
     row = { version: 1, configuration: JSON.stringify(initial) };
   }
-  const configuration = validateModelConfiguration(JSON.parse(String(row.configuration)));
+  const parsed = JSON.parse(String(row.configuration)) as ModelConfiguration;
+  if (!parsed.bindings.music_long) {
+    parsed.bindings.music_long = parsed.bindings.music_score;
+  }
+  const configuration = validateModelConfiguration(parsed);
   refreshCredentialsCache(configuration.profiles);
   return { version: Number(row.version), configuration };
 }
@@ -294,6 +308,7 @@ export function saveModelConfiguration(expectedVersion: number, rawConfig: unkno
     now,
   );
   refreshCredentialsCache(configuration.profiles);
+  void cloudWriteDoc('studio_config', 'models', { version, payload: JSON.stringify(configuration) });
   return { version, configuration };
 }
 
@@ -378,6 +393,8 @@ export function saveProfileCredential(
   ).run(profileId, nextKeyEnc, nextKeyMask, nextBaseUrl, now);
 
   refreshCredentialsCache();
+  const allSecrets = db.prepare('SELECT profile_id, api_key_enc, api_key_mask, base_url, source, updated_at FROM model_provider_secrets').all();
+  void cloudWriteDoc('studio_config', 'secrets', { payload: JSON.stringify(allSecrets) });
   return {
     profileId,
     keyConfigured: Boolean(nextKeyEnc),
@@ -390,6 +407,8 @@ export function saveProfileCredential(
 export function clearProfileCredential(profileId: string) {
   db.prepare('DELETE FROM model_provider_secrets WHERE profile_id = ?').run(profileId);
   refreshCredentialsCache();
+  const allSecrets = db.prepare('SELECT profile_id, api_key_enc, api_key_mask, base_url, source, updated_at FROM model_provider_secrets').all();
+  void cloudWriteDoc('studio_config', 'secrets', { payload: JSON.stringify(allSecrets) });
   return { cleared: true, profileId };
 }
 
@@ -667,7 +686,71 @@ export function saveCreativeSkills(expectedVersion: number, raw: unknown): {
     JSON.stringify(next),
     now,
   );
+  void cloudWriteDoc('studio_config', 'skills', { version, payload: JSON.stringify(next) });
   return { version, configuration: next };
+}
+
+export async function hydrateModelsAndSkillsFromCloud(): Promise<void> {
+  const docs = await cloudReadCollection('studio_config');
+  if (!docs.length) return;
+  const now = new Date().toISOString();
+
+  for (const { id, data } of docs) {
+    if (id === 'models' && typeof data.payload === 'string') {
+      try {
+        const parsed = JSON.parse(data.payload) as ModelConfiguration;
+        if (!parsed.bindings.music_long) parsed.bindings.music_long = parsed.bindings.music_score;
+        const validated = validateModelConfiguration(parsed);
+        const ver = Number(data.version) || 1;
+        db.prepare(
+          `INSERT INTO model_configuration (id, version, configuration, updated_at) VALUES (1, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET version = excluded.version, configuration = excluded.configuration, updated_at = excluded.updated_at`,
+        ).run(ver, JSON.stringify(validated), now);
+      } catch {
+        // Ignore malformed cloud snapshot
+      }
+    } else if (id === 'secrets' && typeof data.payload === 'string') {
+      try {
+        const rows = JSON.parse(data.payload) as any[];
+        const stmt = db.prepare(
+          `INSERT INTO model_provider_secrets (profile_id, api_key_enc, api_key_mask, base_url, source, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(profile_id) DO UPDATE SET
+             api_key_enc = excluded.api_key_enc,
+             api_key_mask = excluded.api_key_mask,
+             base_url = excluded.base_url,
+             source = excluded.source,
+             updated_at = excluded.updated_at`,
+        );
+        for (const r of rows) {
+          if (r?.profile_id) {
+            stmt.run(
+              String(r.profile_id),
+              r.api_key_enc ?? null,
+              String(r.api_key_mask || ''),
+              String(r.base_url || ''),
+              r.source === 'env_import' ? 'env_import' : 'online',
+              String(r.updated_at || now),
+            );
+          }
+        }
+        refreshCredentialsCache();
+      } catch {
+        // Ignore malformed cloud snapshot
+      }
+    } else if (id === 'skills' && typeof data.payload === 'string') {
+      try {
+        const validated = validateCreativeSkills(JSON.parse(data.payload));
+        const ver = Number(data.version) || 1;
+        db.prepare(
+          `INSERT INTO creative_skill_config (id, version, configuration, updated_at) VALUES (1, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET version = excluded.version, configuration = excluded.configuration, updated_at = excluded.updated_at`,
+        ).run(ver, JSON.stringify(validated), now);
+      } catch {
+        // Ignore malformed cloud snapshot
+      }
+    }
+  }
 }
 
 export { providerCapability };

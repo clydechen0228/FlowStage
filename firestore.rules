@@ -1,0 +1,28 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   Collection studio_config (ID: 'models' | 'secrets' | 'skills') -> fields: version: number (optional), payload: string (required, size <= 200000), _syncedAt: string (optional)
+//   Collection projects (ID: projectId) -> fields: id: string (required, size <= 100), title: string (required, size <= 160), ownerId: string (optional, size <= 128), payload: string (required, size <= 500000), updatedAt: string (required, size <= 64), _syncedAt: string (optional)
+//
+// Access Matrix:
+//   All persistence for FlowStage runs strictly through the Express backend using firebase-admin/firestore
+//   (which bypasses client security rules). Direct browser/client SDK access to Firestore is denied by default
+//   so encrypted provider secrets and server-managed studio state can never be read or mutated from the client.
+//   - /studio_config/{docId}: get/list/create/update/delete -> server only (client denied)
+//   - /projects/{projectId}: get/list/create/update/delete -> server only (client denied)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /studio_config/{docId} {
+      allow read, write: if false;
+    }
+
+    match /projects/{projectId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
