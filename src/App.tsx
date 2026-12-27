@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Clapperboard, Cpu, Film, Layers, LogIn, LogOut, PenTool, Plus, Sparkles, XCircle } from 'lucide-react';
+import { Bot, Clapperboard, Cpu, Film, Layers, LogIn, LogOut, PenTool, Plus, Sparkles, XCircle } from 'lucide-react';
 import { apiRequest } from './api';
 import { auth, onAuthStateChanged, signInWithGoogle, signOutStudio, type User } from './firebaseClient';
 import type { AspectRatio, BatchJobState, MediaArtifactRecord, StudioProject } from './sharedProxy';
@@ -8,6 +8,7 @@ import { DirectorStage } from './components/DirectorStage';
 import { ProductionStage } from './components/ProductionStage';
 import { CompositorStage } from './components/CompositorStage';
 import { ModelSettingsPage } from './components/ModelSettingsPage';
+import { AutoPilotModal } from './components/AutoPilotModal';
 
 type StageId = 'writer' | 'director' | 'production' | 'compositor' | 'models';
 const VALID_STAGES: StageId[] = ['writer', 'director', 'production', 'compositor', 'models'];
@@ -43,8 +44,9 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState('');
   const [error, setError] = useState('');
 
-  // New project dialog
+  // New project dialog & AI Director Auto-Pilot modal
   const [showNewProject, setShowNewProject] = useState(false);
+  const [showAutoPilot, setShowAutoPilot] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newPremise, setNewPremise] = useState('');
   const [newAspect, setNewAspect] = useState<AspectRatio>('16:9');
@@ -169,6 +171,15 @@ export const App: React.FC = () => {
               >
                 <Plus size={13} />
                 新建影片
+              </button>
+              <button
+                id="btn-open-autopilot"
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setShowAutoPilot(true)}
+              >
+                <Bot size={13} />
+                AI 导演自动出片
               </button>
             </div>
           )}
@@ -509,6 +520,22 @@ export const App: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* AI DIRECTOR AUTO-PILOT MODAL */}
+      {showAutoPilot && (
+        <AutoPilotModal
+          activeProject={project}
+          onClose={() => setShowAutoPilot(false)}
+          onCompleted={async (projId, openStage) => {
+            const list = await apiRequest('/api/projects');
+            setProjects(list.items || []);
+            await loadProjectDetail(projId);
+            setShowAutoPilot(false);
+            setStage(openStage);
+            setToast('AI 导演 Auto-Pilot 已通过 MCP 工具链完成全流程制片。');
+          }}
+        />
       )}
     </div>
   );

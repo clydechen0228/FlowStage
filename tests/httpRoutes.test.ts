@@ -81,5 +81,55 @@ describe('FlowStage Express HTTP API Routes', () => {
     expect(contRes.status).toBe(200);
     const contBody = await contRes.json();
     expect(contBody.report).toContain('第 1 镜');
+
+    // Test external MCP client probe against FlowStage's own Streamable HTTP MCP endpoint
+    const probeRes = await fetch(`${baseUrl}/api/mcp/probe-external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: `${baseUrl}/api/mcp` }),
+    });
+    expect(probeRes.status).toBe(200);
+    const probeBody = await probeRes.json();
+    expect(probeBody.ok).toBe(true);
+    expect(probeBody.serverName).toBe('flowstage-genmedia-mcp');
+    expect(probeBody.tools.length).toBe(11);
   });
+
+  it('executes AI Director Auto-Pilot Agent end-to-end via MCP tools and produces a master MP4', async () => {
+    const startRes = await fetch(`${baseUrl}/api/agent/autopilot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'AutoPilot 测试短片',
+        premise: '清晨薄雾中的玻璃花房，一滴露珠落在薰衣草叶尖，光线缓缓铺满桌面。',
+        aspectRatio: '16:9',
+        targetDurationSec: 12,
+        generateIngredients: true,
+        generateShotMedia: false,
+        generateAudio: true,
+        composeMaster: true,
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const started = await startRes.json();
+    expect(started.runId).toMatch(/^ap_/);
+
+    let current = started;
+    const deadline = Date.now() + 90_000;
+    while (current.status === 'running' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 500));
+      const pollRes = await fetch(`${baseUrl}/api/agent/autopilot/${started.runId}`);
+      expect(pollRes.status).toBe(200);
+      current = await pollRes.json();
+    }
+
+    expect(current.status).toBe('done');
+    expect(current.projectId).toBeTruthy();
+    expect(current.masterArtifactId).toMatch(/^media_/);
+    expect(current.googleFlowPackReady).toBe(true);
+
+    const mp4Res = await fetch(`${baseUrl}/api/media/${current.masterArtifactId}`);
+    expect(mp4Res.status).toBe(200);
+    expect(mp4Res.headers.get('content-type')).toBe('video/mp4');
+  }, 100_000);
 });

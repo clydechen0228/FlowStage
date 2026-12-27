@@ -18,6 +18,12 @@ import {
   renderStudioConceptPlatePng,
   synthesizeProceduralScoreMp3,
 } from './mediaRenderer';
+import {
+  invokeExternalMcpImageOrNull,
+  invokeExternalMcpMusicOrNull,
+  invokeExternalMcpTtsOrNull,
+  invokeExternalMcpVideoOrNull,
+} from './mcpClient';
 import { isOpenAiCompatProvider, isVertexProvider, type ModelFeature, type ModelProfile } from '../shared/modelConfig';
 import type { AspectRatio, MusicMoodId } from '../shared/studioTypes';
 
@@ -202,6 +208,12 @@ export async function invokeImageGeneration(input: {
     seedIndex?: number;
   };
 }): Promise<{ bytes: Buffer; mimeType: string; model: string; sourceMode: 'live_ai' | 'local_studio' }> {
+  const mcpImage = await invokeExternalMcpImageOrNull({
+    prompt: input.prompt,
+    aspectRatio: input.aspectRatio,
+  });
+  if (mcpImage) return mcpImage;
+
   const profile = getSelectedProfile('ingredient_image');
 
   if (hasLiveCredentials(profile)) {
@@ -318,6 +330,14 @@ export async function invokeVeoVideoOrNull(input: {
   startFrame?: { bytes: Buffer; mimeType: string };
   endFrame?: { bytes: Buffer; mimeType: string };
 }): Promise<{ bytes: Buffer; model: string; sourceMode: 'live_ai' } | null> {
+  const mcpVideo = await invokeExternalMcpVideoOrNull({
+    prompt: input.prompt,
+    aspectRatio: input.aspectRatio,
+    durationSec: input.durationSec,
+    startFrame: input.startFrame,
+  });
+  if (mcpVideo) return mcpVideo;
+
   const profile = getSelectedProfile('shot_video');
   if (!hasLiveCredentials(profile)) return null;
 
@@ -422,6 +442,30 @@ export async function invokeTtsOrNull(input: {
   text: string;
   voiceId: string;
 }): Promise<{ bytes: Buffer; durationSec: number; srt: string; model: string; sourceMode: 'live_ai' } | null> {
+  const mcpTts = await invokeExternalMcpTtsOrNull(input);
+  if (mcpTts) {
+    const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-mcp-tts-'));
+    try {
+      const ext = mcpTts.mimeType.includes('wav') ? 'wav' : 'mp3';
+      const src = path.join(work, `speech.${ext}`);
+      const mp3File = path.join(work, 'speech.mp3');
+      await writeFile(src, mcpTts.bytes);
+      if (ext !== 'mp3') {
+        await execFileAsync(
+          FFMPEG_BIN,
+          ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', src, '-c:a', 'libmp3lame', '-b:a', '160k', '-y', mp3File],
+          { timeout: 30000 },
+        );
+      }
+      const durationSec = await probeMediaDuration(mp3File);
+      const bytes = await readFile(mp3File);
+      const srt = buildSrtFromSentences(input.text, durationSec);
+      return { bytes, durationSec, srt, model: mcpTts.model, sourceMode: 'live_ai' };
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  }
+
   const profile = getSelectedProfile('voice_narration');
   if (!hasLiveCredentials(profile)) return null;
 
@@ -529,6 +573,38 @@ export async function invokeMusicGeneration(input: {
   model: string;
   sourceMode: 'live_ai' | 'local_studio';
 }> {
+  if (!input.preferProcedural) {
+    const mcpMusic = await invokeExternalMcpMusicOrNull({
+      prompt: input.prompt,
+      durationSec: input.durationSec,
+    });
+    if (mcpMusic) {
+      const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-mcp-music-'));
+      try {
+        const ext = mcpMusic.mimeType.includes('wav') ? 'wav' : 'mp3';
+        const src = path.join(work, `score.${ext}`);
+        const out = path.join(work, 'score.mp3');
+        await writeFile(src, mcpMusic.bytes);
+        if (ext !== 'mp3') {
+          await execFileAsync(
+            FFMPEG_BIN,
+            ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', src, '-c:a', 'libmp3lame', '-b:a', '192k', '-y', out],
+            { timeout: 30000 },
+          );
+        }
+        const durationSec = await probeMediaDuration(out);
+        return {
+          bytes: await readFile(out),
+          durationSec,
+          model: mcpMusic.model,
+          sourceMode: 'live_ai',
+        };
+      } finally {
+        await rm(work, { recursive: true, force: true });
+      }
+    }
+  }
+
   const feature: ModelFeature = input.lengthMode === 'full' ? 'music_long' : 'music_score';
   const profile = getSelectedProfile(feature);
 

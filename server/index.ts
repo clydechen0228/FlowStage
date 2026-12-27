@@ -41,6 +41,8 @@ import {
   startBatchProduction,
 } from './orchestrator';
 import { MCP_SERVER_INFO, MCP_TOOLS, handleMcpJsonRpc } from './mcpServer';
+import { getExternalMcpUrl, probeExternalMcp, type ExternalMcpSlot } from './mcpClient';
+import { getAutoPilotRun, listAutoPilotRuns, startAutoPilotRun } from './agentDirector';
 
 export const app = express();
 app.use(express.json({ limit: '35mb' }));
@@ -444,6 +446,44 @@ app.get('/api/mcp/info', (_req, res) => {
 app.post('/api/mcp', async (req, res) => {
   const response = await handleMcpJsonRpc(req.body || {});
   res.json(response);
+});
+
+app.post('/api/mcp/probe-external', async (req, res) => {
+  try {
+    const slot = typeof req.body?.slot === 'string' ? (req.body.slot as ExternalMcpSlot) : undefined;
+    const rawUrl = typeof req.body?.url === 'string' && req.body.url.trim()
+      ? req.body.url.trim()
+      : slot
+        ? getExternalMcpUrl(slot)
+        : '';
+    if (!rawUrl) return res.status(400).json({ error: 'MCP_URL_REQUIRED' });
+    const result = await probeExternalMcp(rawUrl);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'MCP_PROBE_FAILED' });
+  }
+});
+
+// ============================================================================
+// AI DIRECTOR AUTO-PILOT AGENT ROUTES (MCP Tool-Calling Orchestrator)
+// ============================================================================
+app.get('/api/agent/autopilot', (_req, res) => {
+  res.json({ items: listAutoPilotRuns() });
+});
+
+app.post('/api/agent/autopilot', async (req, res) => {
+  try {
+    const run = await startAutoPilotRun(req.body || {});
+    res.json(run);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'AUTOPILOT_START_FAILED' });
+  }
+});
+
+app.get('/api/agent/autopilot/:runId', (req, res) => {
+  const run = getAutoPilotRun(req.params.runId);
+  if (!run) return res.status(404).json({ error: 'AUTOPILOT_RUN_NOT_FOUND' });
+  return res.json(run);
 });
 
 // Serve built SPA in production

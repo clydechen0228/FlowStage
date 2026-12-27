@@ -76,6 +76,10 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
   // MCP interactive inspector state
   const [mcpInfo, setMcpInfo] = useState<any>(null);
   const [mcpTestOutput, setMcpTestOutput] = useState('');
+  const [probingSlot, setProbingSlot] = useState('');
+  const [externalMcpProbes, setExternalMcpProbes] = useState<
+    Record<string, { ok: boolean; serverName?: string; latencyMs: number; tools: Array<{ name: string }>; error?: string }>
+  >({});
 
   const loadAll = async (silent = false) => {
     setBusy(true);
@@ -1042,39 +1046,97 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
 
           <div className="panel stack-md">
             <div>
-              <h3 className="section-title">外部 Google Cloud mcp-genmedia 服务桥接（选填）</h3>
+              <h3 className="section-title">外部 Google Cloud mcp-genmedia / HTTP MCP 客户端（已接线）</h3>
               <p className="section-desc">
-                如果你在本地或云端独立运行了 Google 官方 Go 版 MCP 服务（
-                <code className="mono">mcp-veo-go</code>、<code className="mono">mcp-nanobanana-go</code>、
-                <code className="mono">mcp-lyria-go</code>、<code className="mono">mcp-chirp3-go</code>、
-                <code className="mono">mcp-avtool-go</code>），可在此登记其 HTTP/SSE 端点统一纳管。
+                支持对接 Google 官方 <code className="mono">mcp-genmedia</code>（<code className="mono">mcp-veo-go</code>、
+                <code className="mono">mcp-nanobanana-go</code>、<code className="mono">mcp-lyria-go</code>、
+                <code className="mono">mcp-chirp3-go</code>）或任意本地/云端 Streamable HTTP MCP 桥接服务。配置并保存后，FlowStage 在生成图像、视频、配音与配乐时会
+                <strong>优先通过 MCP Client 发起 tools/call</strong>，若外部 MCP 不可用再自动回退至已配置的直连 API 或本地引擎。
               </p>
             </div>
 
             {(
               [
-                ['veoUrl', 'mcp-veo-go (Veo 3.1 视频生成服务 URL)'],
-                ['nanobananaUrl', 'mcp-nanobanana-go (Nano Banana 图像服务 URL)'],
-                ['lyriaUrl', 'mcp-lyria-go (Lyria 音乐生成服务 URL)'],
-                ['chirp3Url', 'mcp-chirp3-go (Chirp 3 HD 配音服务 URL)'],
-                ['avtoolUrl', 'mcp-avtool-go (FFmpeg 合成服务 URL)'],
+                ['veoUrl', 'mcp-veo-go / 自定义视频 MCP (Veo 3.1 / Flow 视频生成 URL)'],
+                ['nanobananaUrl', 'mcp-nanobanana-go / 自定义生图 MCP (Nano Banana 图像服务 URL)'],
+                ['lyriaUrl', 'mcp-lyria-go / 自定义配乐 MCP (Lyria 音乐生成服务 URL)'],
+                ['chirp3Url', 'mcp-chirp3-go / 自定义配音 MCP (Chirp 3 HD 配音服务 URL)'],
+                ['avtoolUrl', 'mcp-avtool-go / 自定义合成 MCP (FFmpeg 合成服务 URL)'],
               ] as const
-            ).map(([key, label]) => (
-              <label key={key} className="field-label">
-                {label}
-                <input
-                  className="input mono"
-                  placeholder="http://127.0.0.1:8090/mcp"
-                  value={config.externalMcp?.[key] || ''}
-                  onChange={(e) =>
-                    updateConfig({
-                      ...config,
-                      externalMcp: { ...(config.externalMcp || {}), [key]: e.target.value },
-                    })
-                  }
-                />
-              </label>
-            ))}
+            ).map(([key, label]) => {
+              const urlVal = config.externalMcp?.[key] || '';
+              const probe = externalMcpProbes[key];
+              return (
+                <div key={key} className="panel-inset stack-sm" style={{ padding: '10px 12px' }}>
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    {label}
+                    <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                      <input
+                        id={`input-ext-mcp-${key}`}
+                        className="input mono"
+                        style={{ flex: 1 }}
+                        placeholder="https://your-mcp-host/mcp 或 http://127.0.0.1:8090/mcp"
+                        value={urlVal}
+                        onChange={(e) =>
+                          updateConfig({
+                            ...config,
+                            externalMcp: { ...(config.externalMcp || {}), [key]: e.target.value },
+                          })
+                        }
+                      />
+                      <button
+                        id={`btn-probe-ext-mcp-${key}`}
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={!urlVal.trim() || probingSlot === key}
+                        onClick={async () => {
+                          setProbingSlot(key);
+                          try {
+                            const res = await apiRequest('/api/mcp/probe-external', {
+                              method: 'POST',
+                              body: JSON.stringify({ url: urlVal.trim() }),
+                            });
+                            setExternalMcpProbes((prev) => ({ ...prev, [key]: res }));
+                          } catch (e) {
+                            setExternalMcpProbes((prev) => ({
+                              ...prev,
+                              [key]: { ok: false, latencyMs: 0, tools: [], error: (e as Error).message },
+                            }));
+                          } finally {
+                            setProbingSlot('');
+                          }
+                        }}
+                      >
+                        <PlugZap size={13} />
+                        {probingSlot === key ? '探测中…' : '探测连接'}
+                      </button>
+                    </div>
+                  </label>
+                  {probe && (
+                    <div style={{ fontSize: 11.5 }}>
+                      {probe.ok ? (
+                        <div className="stack-sm">
+                          <span style={{ color: 'var(--accent-jade)' }}>
+                            已连接 {probe.serverName || 'MCP Server'} · 发现 {probe.tools.length} 个工具 ({probe.latencyMs}ms)
+                          </span>
+                          {probe.tools.length > 0 && (
+                            <div className="row-wrap" style={{ gap: 4 }}>
+                              {probe.tools.slice(0, 6).map((t) => (
+                                <span key={t.name} className="badge badge-neutral mono" style={{ fontSize: 10.5 }}>
+                                  {t.name}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span style={{ color: 'var(--accent-rose)' }}>探测失败：{probe.error || '无法连接'}</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
 
             <button type="button" className="btn btn-primary" disabled={busy || !dirty} onClick={() => void saveConfig()}>
               <Save size={14} />
