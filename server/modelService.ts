@@ -118,10 +118,10 @@ export function defaultModelConfiguration(): ModelConfiguration {
   });
 
   const profiles: ModelProfile[] = [
-    make('gemini-pro-studio', 'Gemini 2.5 Pro · 编剧与导演 (AI Studio)', 'gemini_text', 'gemini-2.5-pro', 'GEMINI_API_KEY', '', {
+    make('gemini-pro-studio', 'Gemini 3.8 Flash · 编剧与导演主力 (AI Studio)', 'gemini_text', 'gemini-3.8-flash', 'GEMINI_API_KEY', '', {
       fallbackId: 'glm-compat',
     }),
-    make('gemini-flash-studio', 'Gemini 2.5 Flash · 高速编排 (AI Studio)', 'gemini_text', 'gemini-2.5-flash', 'GEMINI_API_KEY', '', {
+    make('gemini-flash-studio', 'Gemini 3.1 Flash Lite · 高速编排 (AI Studio)', 'gemini_text', 'gemini-3.1-flash-lite', 'GEMINI_API_KEY', '', {
       fallbackId: 'glm-compat',
     }),
     make('scentora-gemini-text', 'Scentora · Gemini 3.8 Flash (AI Studio)', 'gemini_text', 'gemini-3.8-flash', 'GEMINI_API_KEY', '', {
@@ -130,7 +130,7 @@ export function defaultModelConfiguration(): ModelConfiguration {
     make('scentora-gemini-lite', 'Scentora · Gemini 3.1 Flash Lite (AI Studio)', 'gemini_text', 'gemini-3.1-flash-lite', 'GEMINI_API_KEY', '', {
       fallbackId: 'glm-compat',
     }),
-    make('vertex-gemini-pro', 'Vertex AI · Gemini 2.5 Pro (GCP)', 'vertex_text', 'gemini-2.5-pro', 'VERTEX_ACCESS_TOKEN', '', {
+    make('vertex-gemini-pro', 'Vertex AI · Gemini 3.8 Flash (GCP)', 'vertex_text', 'gemini-3.8-flash', 'VERTEX_ACCESS_TOKEN', '', {
       gcpProject,
       gcpLocation,
     }),
@@ -282,7 +282,30 @@ export function readModelConfiguration(): { version: number; configuration: Mode
   if (!parsed.bindings.music_long) {
     parsed.bindings.music_long = parsed.bindings.music_score;
   }
+  let migrated = false;
+  for (const p of parsed.profiles) {
+    if (p.model === 'gemini-2.5-pro') {
+      p.model = 'gemini-3.8-flash';
+      p.label = p.label.replace(/Gemini 2\.5 Pro/gi, 'Gemini 3.8 Flash');
+      migrated = true;
+    } else if (p.model === 'gemini-2.5-flash') {
+      p.model = 'gemini-3.1-flash-lite';
+      p.label = p.label.replace(/Gemini 2\.5 Flash/gi, 'Gemini 3.1 Flash Lite');
+      migrated = true;
+    }
+  }
   const configuration = validateModelConfiguration(parsed);
+  if (migrated) {
+    const now = new Date().toISOString();
+    db.prepare('UPDATE model_configuration SET configuration = ?, updated_at = ? WHERE id = 1').run(
+      JSON.stringify(configuration),
+      now,
+    );
+    void cloudWriteDoc('studio_config', 'models', {
+      version: Number(row.version),
+      payload: JSON.stringify(configuration),
+    });
+  }
   refreshCredentialsCache(configuration.profiles);
   return { version: Number(row.version), configuration };
 }
@@ -503,7 +526,7 @@ export async function checkProfileConnection(profileId: string): Promise<{ ok: b
         ok = resp.ok;
         detail = ok
           ? `Google AI Studio 模型「${p.model}」连接查询通过（未消耗生成额度）`
-          : `Google AI Studio 查询返回 HTTP ${resp.status}，请核对 API Key 或模型名称（如 gemini-2.5-flash / veo-3.1-generate-preview）`;
+          : `Google AI Studio 查询返回 HTTP ${resp.status}，请核对 API Key 或模型名称（如 gemini-3.8-flash / gemini-3.1-flash-lite / veo-3.1-generate-preview）`;
       } catch {
         detail = '连接 Google AI Studio 超时或不可达，请检查网络或自定义代理 Base URL。';
       }

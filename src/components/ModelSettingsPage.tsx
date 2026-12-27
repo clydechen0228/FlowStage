@@ -61,7 +61,7 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
   const [showNewModal, setShowNewModal] = useState(false);
   const [newLabel, setNewLabel] = useState('自定义模型配置');
   const [newProvider, setNewProvider] = useState<ModelProvider>('gemini_text');
-  const [newModelId, setNewModelId] = useState('gemini-2.5-pro');
+  const [newModelId, setNewModelId] = useState('gemini-3.8-flash');
 
   // Creative Skills state
   const [skillsConfig, setSkillsConfig] = useState<CreativeSkillsConfig | null>(null);
@@ -1165,10 +1165,10 @@ export const ModelSettingsPage: React.FC<{ onConfigSaved?: () => void }> = ({ on
                   setNewProvider(p);
                   if (p === 'openai_text') setNewModelId('deepseek-chat');
                   else if (p.includes('veo')) setNewModelId('veo-3.1-generate-preview');
-                  else if (p.includes('image')) setNewModelId('gemini-2.5-flash-image-preview');
+                  else if (p.includes('image')) setNewModelId('gemini-3.1-flash-lite-image');
                   else if (p.includes('tts')) setNewModelId('gemini-2.5-flash-preview-tts');
-                  else if (p.includes('lyria')) setNewModelId('lyria-002');
-                  else setNewModelId('gemini-2.5-pro');
+                  else if (p.includes('lyria')) setNewModelId('lyria-3-clip-preview');
+                  else setNewModelId('gemini-3.8-flash');
                 }}
               >
                 {modelProviders.map((id) => (
