@@ -878,7 +878,7 @@ export async function composeMasterTimelineMp4(input: {
         '0:v:0',
         '-map',
         srcHasAudio ? '0:a:0' : '1:a:0',
-        ...(srcHasAudio ? ['-af', `aresample=44100,apad=whole_dur=${segDuration}`] : []),
+        ...(srcHasAudio ? ['-af', 'aresample=44100,apad'] : []),
         '-r',
         '24',
         '-c:v',
