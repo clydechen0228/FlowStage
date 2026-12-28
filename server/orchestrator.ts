@@ -773,19 +773,29 @@ Return strictly valid JSON matching:
       "kind": "character" | "location" | "prop" | "style",
       "name": "string",
       "summary": "string",
-      "visualPrompt": "English detailed visual prompt for Nano Banana / Veo reference consistency",
+      "visualPrompt": "English detailed visual prompt for Nano Banana / Veo reference consistency (IMPORTANT: for any Chinese/East Asian character, explicitly state 'East Asian Chinese man/woman, black hair, authentic Chinese facial features' so the image model never renders a Western face)",
       "continuityRules": "Chinese concrete continuity rules across shots"
     }
   ]
 }`;
 
+  const existingIngredients = project.screenplay.ingredients || [];
   const userPrompt = JSON.stringify({
     title: project.title,
+    episodeNumber: project.episodeNumber || 1,
     genre: project.genre,
     aspectRatio: project.aspectRatio,
     targetDurationSec: project.targetDurationSec,
     pacing: project.pacing,
     premise: project.premise,
+    previousEpisodeRecap: project.previousEpisodeRecap || undefined,
+    continuityLedger: project.seriesContinuity?.continuityLedger || undefined,
+    inheritedCharactersAndAssets: existingIngredients.map((i) => ({
+      name: i.name,
+      kind: i.kind,
+      summary: i.summary,
+      hasLockedPortrait: Boolean(i.artifactId),
+    })),
   });
 
   const live = await invokeTextOrNull('writer_script', sysPrompt, userPrompt, {
@@ -797,7 +807,8 @@ Return strictly valid JSON matching:
   const now = new Date().toISOString();
   if (live) {
     const parsed = parseJsonResponse<any>(live.text);
-    const ingredients: FlowIngredient[] = (Array.isArray(parsed.ingredients) ? parsed.ingredients : [])
+    const normName = (s: string) => s.replace(/\([^)]*\)|（[^）]*）|\s+/g, '').toLowerCase();
+    const generatedIngredients: FlowIngredient[] = (Array.isArray(parsed.ingredients) ? parsed.ingredients : [])
       .slice(0, 8)
       .map((item: any, idx: number) => ({
         id: `ing_${idx + 1}_${randomUUID().slice(0, 6)}`,
@@ -807,6 +818,35 @@ Return strictly valid JSON matching:
         visualPrompt: String(item.visualPrompt || item.summary || '').slice(0, 800),
         continuityRules: String(item.continuityRules || '保持跨镜头外观与光线方向一致').slice(0, 400),
       }));
+
+    // Preserve all inherited / locked portraits from Episode N-1 (match by normalized name so faces NEVER reset!)
+    const mergedIngredients: FlowIngredient[] = existingIngredients
+      .filter((old) => Boolean(old.artifactId))
+      .map((old) => {
+        const match = generatedIngredients.find((g) => {
+          const a = normName(old.name);
+          const b = normName(g.name);
+          return a && b && (a === b || a.includes(b) || b.includes(a));
+        });
+        return match
+          ? {
+              ...old,
+              summary: match.summary || old.summary,
+              continuityRules: match.continuityRules || old.continuityRules,
+            }
+          : old;
+      });
+
+    for (const g of generatedIngredients) {
+      const b = normName(g.name);
+      const alreadyKept = mergedIngredients.some((m) => {
+        const a = normName(m.name);
+        return a && b && (a === b || a.includes(b) || b.includes(a));
+      });
+      if (!alreadyKept && mergedIngredients.length < 8) {
+        mergedIngredients.push(g);
+      }
+    }
 
     project.screenplay = {
       logline: String(parsed.logline || project.premise).slice(0, 300),
@@ -819,7 +859,7 @@ Return strictly valid JSON matching:
         targetSeconds: Number(parsed.acts?.[i]?.targetSeconds) || Math.round(project.targetDurationSec / 3),
       })),
       fullScript: String(parsed.fullScript || project.premise).slice(0, 6000),
-      ingredients,
+      ingredients: mergedIngredients.length ? mergedIngredients : generatedIngredients,
       generatedBy: live.model,
       updatedAt: now,
     };
@@ -890,7 +930,14 @@ export async function generateIngredientReferenceImage(
   if (idx < 0) throw new Error('INGREDIENT_NOT_FOUND');
   const ing = project.screenplay.ingredients[idx];
 
-  const prompt = `Google Flow Reference Ingredient Sheet (${ing.kind}): ${ing.visualPrompt}. Continuity anchor: ${ing.continuityRules}. Full-bleed cinematic photography, neutral clean composition, no text, no labels, no watermark.`;
+  const isChineseCharacter =
+    ing.kind === 'character' &&
+    /[\u4e00-\u9fff]/.test(`${project.title} ${ing.name} ${ing.summary}`) &&
+    !/east asian|chinese|asian|japanese|korean|caucasian|european|african/i.test(ing.visualPrompt);
+  const ethnicityAnchor = isChineseCharacter
+    ? 'Authentic East Asian Chinese person, natural Chinese facial features, black hair, '
+    : '';
+  const prompt = `Google Flow Reference Ingredient Sheet (${ing.kind}): ${ethnicityAnchor}${ing.visualPrompt}. Continuity anchor: ${ing.continuityRules}. Full-bleed cinematic photography, neutral clean composition, no text, no labels, no watermark.`;
   const result = await invokeImageGeneration({
     prompt,
     aspectRatio: project.aspectRatio,
