@@ -1104,7 +1104,11 @@ Allowed cameraMotion: ${JSON.stringify(CAMERA_CONTROLS.map((c) => c.id))}
 Allowed transition: ["cut","dissolve","fade-black","j-cut","l-cut"]
 Allowed productionRoute: ["veo_video","keyframes_video","motion_svg"]
 Available ingredientIds: ${JSON.stringify(project.screenplay.ingredients.map((i) => ({ id: i.id, name: i.name, kind: i.kind })))}
-IMPORTANT: visualScene must describe ONLY physical camera-visible subjects, lighting, framing and motion — NEVER include subtitles or typography instructions in visualScene.
+IMPORTANT RULES:
+1. visualScene must describe ONLY physical camera-visible subjects, lighting, framing and motion — NEVER include subtitles or typography instructions in visualScene.
+2. STRICT LIP-SYNC & SPOKEN BUDGET RULE: Natural Mandarin cinema speech is ~3.3 characters/second. For ANY on-camera speaking shot (5-6s), spokenVoiceover MUST be strictly 12–20 Chinese characters (max 22 chars) so the character finishes speaking naturally inside the 6s AI video clip with native lip-sync and ZERO slow-motion stretching! NEVER cram 35-45 characters into a single 5-6s shot — split long monologues across 2 consecutive shots (e.g., Shot A speaking close-up 16 chars -> Shot B reaction/over-the-shoulder/wide shot 16 chars with sceneContinuity="continue_prev").
+3. For shots in the same physical scene/time immediately following the previous shot, set sceneContinuity="continue_prev" (so FlowStage auto-chains the previous shot's final frame!). Only set "new_scene" on Shot 1 or when changing location/time.
+4. Whenever 2+ characters appear in the same shot, fill characterBlocking with clear left/right/foreground placement and 180-degree eye-line direction (e.g., "前景左：林默（侧身朝右）｜中景右：周铁山（正面微惊）").
 Return strictly valid JSON:
 {
   "shots": [
@@ -1117,9 +1121,11 @@ Return strictly valid JSON:
       "transition": "string from allowed list",
       "productionRoute": "veo_video" | "keyframes_video" | "motion_svg",
       "ingredientIds": ["id1"],
+      "sceneContinuity": "continue_prev" | "new_scene",
+      "characterBlocking": "string (optional spatial blocking for multi-character shots)",
       "visualScene": "string",
-      "spokenVoiceover": "string",
-      "onScreenText": "string (<= 24 chars)",
+      "spokenVoiceover": "string (12-20 Chinese chars for 5-6s speaking shots, or empty for silent atmospheric shots)",
+      "onScreenText": "string (<= 20 chars)",
       "soundEffect": "string"
     }
   ]
@@ -1163,6 +1169,8 @@ Return strictly valid JSON:
       const route: ProductionRoute = ['veo_video', 'keyframes_video', 'motion_svg'].includes(s.productionRoute)
         ? s.productionRoute
         : project.conception.defaultRoute;
+      const sceneContinuity: 'continue_prev' | 'new_scene' =
+        idx > 0 && s.sceneContinuity === 'continue_prev' ? 'continue_prev' : 'new_scene';
 
       const shot: StoryboardShot = {
         id: `shot_${String(idx + 1).padStart(2, '0')}_${randomUUID().slice(0, 5)}`,
@@ -1176,6 +1184,8 @@ Return strictly valid JSON:
         transition,
         productionRoute: route,
         ingredientIds: validIngIds,
+        sceneContinuity,
+        characterBlocking: typeof s.characterBlocking === 'string' && s.characterBlocking.trim() ? s.characterBlocking.trim().slice(0, 200) : undefined,
         visualScene: String(s.visualScene || '光影层次丰富的电影画面').slice(0, 600),
         spokenVoiceover: String(s.spokenVoiceover || '').slice(0, 300),
         onScreenText: String(s.onScreenText || s.spokenVoiceover || '').slice(0, 32),
