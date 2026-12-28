@@ -1117,8 +1117,20 @@ Return JSON {"program": AnimationProgram}.`,
     const veoPrompt =
       shot.artDirection?.veoFlowPrompt ||
       compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
-    const startMedia = shot.startFrameArtifactId ? await ensureMediaBytes(shot.startFrameArtifactId) : null;
-    const endMedia = shot.endFrameArtifactId ? await ensureMediaBytes(shot.endFrameArtifactId) : null;
+    let startMedia = shot.startFrameArtifactId ? await ensureMediaBytes(shot.startFrameArtifactId) : null;
+    if (startMedia && startMedia.record.sourceMode === 'local_studio') {
+      // Previously fell back to a local wireframe plate (e.g. during 402/quota); try upgrading to a real AI keyframe first
+      const upgraded = await generateShotKeyframe(projectId, shotIndex, 'start').catch(() => null);
+      if (upgraded && upgraded.sourceMode !== 'local_studio') {
+        project = upgraded.project;
+        startMedia = await ensureMediaBytes(upgraded.artifactId);
+      } else {
+        // Never feed a local wireframe fallback plate into Gemini Omni / Veo 3.1 as a video start frame
+        startMedia = null;
+      }
+    }
+    const rawEndMedia = shot.endFrameArtifactId ? await ensureMediaBytes(shot.endFrameArtifactId) : null;
+    const endMedia = rawEndMedia && rawEndMedia.record.sourceMode !== 'local_studio' ? rawEndMedia : null;
 
     const liveVeo = await invokeVeoVideoOrNull({
       prompt: veoPrompt,
