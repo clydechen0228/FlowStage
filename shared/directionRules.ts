@@ -117,18 +117,38 @@ export function compileGoogleFlowVeoPrompt(
   const isNarratorOnly = /^【\s*(旁白|解说|画外音|Narrator)\s*】/i.test(rawSpoken);
   const cleanDialogue = rawSpoken.replace(/^【[^】]+】\s*/, '').trim();
   const foleyHint = (shot.soundEffect || '').trim();
-  const audioDirection =
-    cleanDialogue && !isNarratorOnly
-      ? `Native Audio & Mandarin Dialogue: The character speaks clearly in natural, expressive Mandarin Chinese with accurate lip-sync and emotional delivery: "${cleanDialogue}". Background foley & sound design: ${foleyHint || 'realistic cinematic environment ambience, footsteps, wind, and atmospheric sound effects'}.`
-      : `Native Audio & Cinematic Sound Design: Rich, immersive realistic foley and ambient sound (${foleyHint || 'heavy atmospheric ambience, realistic environment sounds, subtle cloth and motion foley'}); no random background chatter or off-screen voiceover.`;
+  const blockingLine = (shot.characterBlocking || '').trim()
+    ? `Multi-character spatial blocking & 180-degree axis: ${shot.characterBlocking!.trim()}.`
+    : '';
+  const continuityLine =
+    shot.sceneContinuity === 'continue_prev'
+      ? `Continuous-scene cut: seamlessly match the previous shot's lighting, weather, wardrobe details, prop positions, and screen-direction eye-line.`
+      : '';
+
+  const turns = Array.isArray(shot.dialogueTurns) ? shot.dialogueTurns.filter((t) => t.text?.trim()) : [];
+  let audioDirection = '';
+  if (turns.length > 0) {
+    const posLabel = (p?: string) =>
+      p === 'left' ? 'on the LEFT' : p === 'right' ? 'on the RIGHT' : p === 'center' ? 'in the CENTER' : p === 'offscreen' ? 'OFF-SCREEN' : 'on screen';
+    const turnStr = turns
+      .map((t, i) => `Turn ${i + 1}: ${t.speaker} (${posLabel(t.position)}) speaks clearly in natural Mandarin Chinese with accurate lip-sync: "${t.text.trim()}"`)
+      .join('; ');
+    audioDirection = `Native Audio & Multi-Character Mandarin Dialogue: ${turnStr}. Background foley & sound design: ${foleyHint || 'realistic cinematic environment ambience, footsteps, wind, and atmospheric sound effects'}.`;
+  } else if (cleanDialogue && !isNarratorOnly) {
+    audioDirection = `Native Audio & Mandarin Dialogue: The character speaks clearly in natural, expressive Mandarin Chinese with accurate lip-sync and emotional delivery: "${cleanDialogue}". Background foley & sound design: ${foleyHint || 'realistic cinematic environment ambience, footsteps, wind, and atmospheric sound effects'}.`;
+  } else {
+    audioDirection = `Native Audio & Cinematic Sound Design: Rich, immersive realistic foley and ambient sound (${foleyHint || 'heavy atmospheric ambience, realistic environment sounds, subtle cloth and motion foley'}); no random background chatter or off-screen voiceover.`;
+  }
 
   return [
     `Cinematic ${aspectRatio === '16:9' ? 'widescreen 16:9' : 'vertical 9:16'} film shot (${shot.durationSec}s).`,
     `Shot framing: ${shot.shotSize}, lens ${shot.lens || '35mm anamorphic prime'}.`,
     `Camera direction: ${cam.flowPrompt}.`,
     `Scene action & composition: ${cleanVisual}.`,
+    blockingLine,
+    continuityLine,
     audioDirection,
-    ingredientAnchor ? `Consistent Flow Ingredients: ${ingredientAnchor}.` : '',
+    ingredientAnchor ? `Consistent Flow Ingredients (preserve exact face, hair, costume, and props): ${ingredientAnchor}.` : '',
     `Visual style & color script: ${conception.visualStyle}; palette ${conception.colorPalette}.`,
     `Physically grounded motion, natural gravity and contact shadows. No on-screen text, subtitles, watermarks, logos, split-screen borders, or poster typography.`,
   ]

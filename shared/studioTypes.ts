@@ -109,6 +109,14 @@ export interface DialogueLine {
   text: string;
 }
 
+export interface ShotDialogueTurn {
+  id: string;
+  speaker: string;
+  voiceId?: string;
+  position?: 'left' | 'center' | 'right' | 'offscreen';
+  text: string;
+}
+
 export interface StoryboardShot {
   id: string;
   index: number;
@@ -121,6 +129,9 @@ export interface StoryboardShot {
   transition: ShotTransition;
   productionRoute: ProductionRoute;
   ingredientIds: string[];
+  sceneContinuity?: 'continue_prev' | 'new_scene';
+  characterBlocking?: string;
+  dialogueTurns?: ShotDialogueTurn[];
   visualScene: string;
   spokenVoiceover: string;
   onScreenText: string;
@@ -234,6 +245,20 @@ export interface BatchJobState {
   updatedAt: string;
 }
 
+export interface SeasonEpisodeOutline {
+  episodeNumber: number;
+  title: string;
+  summary: string;
+  cliffhanger: string;
+}
+
+export interface SeriesContinuityState {
+  seasonArc: SeasonEpisodeOutline[];
+  continuityLedger: string[];
+  lastEpisodeFinalFrameArtifactId?: string;
+  updatedAt: string;
+}
+
 export interface StudioProject {
   id: string;
   title: string;
@@ -241,6 +266,7 @@ export interface StudioProject {
   seriesTitle?: string;
   episodeNumber?: number;
   previousEpisodeRecap?: string;
+  seriesContinuity?: SeriesContinuityState;
   comicStyleMode?: boolean;
   genre: FilmGenre;
   aspectRatio: AspectRatio;

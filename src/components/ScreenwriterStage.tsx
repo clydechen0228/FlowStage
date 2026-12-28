@@ -30,8 +30,19 @@ export const ScreenwriterStage: React.FC<{
   onSaveProject: (next: StudioProject) => Promise<void>;
   onRunScreenwriter: () => Promise<void>;
   onGenerateIngredientImage: (ingredientId: string) => Promise<void>;
+  onGenerateAllIngredients: () => Promise<void>;
+  onGenerateSeasonArc: () => Promise<void>;
   onNextStage: () => void;
-}> = ({ project, busy, onSaveProject, onRunScreenwriter, onGenerateIngredientImage, onNextStage }) => {
+}> = ({
+  project,
+  busy,
+  onSaveProject,
+  onRunScreenwriter,
+  onGenerateIngredientImage,
+  onGenerateAllIngredients,
+  onGenerateSeasonArc,
+  onNextStage,
+}) => {
   const [generatingIngId, setGeneratingIngId] = useState('');
   const speech = estimateSpokenSeconds(project.screenplay.fullScript);
   const overBudget = speech.estimatedSec > project.targetDurationSec * 1.08;
@@ -305,10 +316,22 @@ export const ScreenwriterStage: React.FC<{
                 先生成角色与核心空间的参考定妆图，后续分镜生成首尾帧或调用 Veo 3.1 时会自动作为多模态参考注入，解决跨镜头人物变脸与环境跳戏。
               </p>
             </div>
-            <button id="btn-add-ingredient" type="button" className="btn btn-secondary btn-sm" onClick={addIngredient}>
-              <Plus size={14} />
-              新增 Ingredient
-            </button>
+            <div className="row-wrap">
+              <button
+                id="btn-lock-all-ingredients"
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busy || !project.screenplay.ingredients.length}
+                onClick={() => void onGenerateAllIngredients()}
+              >
+                <Sparkles size={14} />
+                {busy ? '生成定妆照中…' : '一键锁定全员定妆照 (R2)'}
+              </button>
+              <button id="btn-add-ingredient" type="button" className="btn btn-secondary btn-sm" onClick={addIngredient}>
+                <Plus size={14} />
+                新增 Ingredient
+              </button>
+            </div>
           </div>
 
           <div className="grid-2">
@@ -397,6 +420,90 @@ export const ScreenwriterStage: React.FC<{
               </article>
             ))}
           </div>
+        </section>
+
+        {/* SERIES BIBLE: SEASON ARC + CONTINUITY MEMORY LEDGER */}
+        <section className="panel stack-md">
+          <div className="row-between">
+            <div>
+              <h3 className="section-title">
+                <BookOpen size={17} color="var(--accent-amber)" />
+                连续剧圣经 · 全季大纲 (Season Arc) & 记忆账本
+              </h3>
+              <p className="section-desc">
+                无需一开始写数万字全剧本：先锁定 6 集全季大纲与「连续性记忆账本」（伤势、装备、地点、伏笔），点击顶部「生成下一集」时会自动继承角色定妆照、固定声线、尾帧锚点与剧情事实。
+              </p>
+            </div>
+            <button
+              id="btn-generate-season-arc"
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy}
+              onClick={() => void onGenerateSeasonArc()}
+            >
+              <Sparkles size={14} />
+              {busy ? '规划全季大纲中…' : 'AI 生成 6 集全季大纲与记忆账本'}
+            </button>
+          </div>
+
+          {project.seriesContinuity?.lastEpisodeFinalFrameArtifactId && (
+            <div className="panel-inset row-between" style={{ gap: 12 }}>
+              <div className="stack-xs">
+                <span className="badge badge-jade">已继承上集片尾接力锚点帧</span>
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  本集第 1 镜生成首帧时会自动引用上一集最后一帧，保持跨集场景与人物连贯。
+                </span>
+              </div>
+              <img
+                src={`/api/media/${project.seriesContinuity.lastEpisodeFinalFrameArtifactId}`}
+                alt="上集片尾锚点帧"
+                style={{ width: 120, height: 68, objectFit: 'cover', borderRadius: 6, border: '1px solid var(--border-subtle)' }}
+              />
+            </div>
+          )}
+
+          {project.seriesContinuity?.seasonArc && project.seriesContinuity.seasonArc.length > 0 && (
+            <div className="grid-2">
+              {project.seriesContinuity.seasonArc.map((ep) => (
+                <div key={ep.episodeNumber} className="panel-inset stack-xs">
+                  <div className="row-between">
+                    <span className={`badge ${ep.episodeNumber === (project.episodeNumber || 1) ? 'badge-amber' : 'badge-neutral'}`}>
+                      第 {ep.episodeNumber} 集
+                    </span>
+                    <strong style={{ fontSize: 12.5 }}>{ep.title}</strong>
+                  </div>
+                  <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>{ep.summary}</p>
+                  {ep.cliffhanger && (
+                    <p style={{ fontSize: 11.5, color: 'var(--accent-amber)', margin: 0 }}>
+                      结尾钩子：{ep.cliffhanger}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <label className="field-label">
+            连续性记忆账本（每行一条硬约束：角色伤势、武器弹药损耗、当前位置、关系变化与伏笔，点击「生成下一集」自动继承）
+            <textarea
+              className="textarea"
+              rows={4}
+              value={(project.seriesContinuity?.continuityLedger || []).join('\n')}
+              placeholder="例如：\n- 林默左臂被冷箭划伤，战衣袖口破损\n- 复合重弩仅剩 3 支特制钢箭\n- 第 1 集结尾两人仍在汴梁城外雨夜破庙中"
+              onChange={(e) => {
+                const lines = e.target.value
+                  .split('\n')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                updateField('seriesContinuity', {
+                  seasonArc: project.seriesContinuity?.seasonArc || [],
+                  continuityLedger: lines,
+                  lastEpisodeFinalFrameArtifactId: project.seriesContinuity?.lastEpisodeFinalFrameArtifactId,
+                  updatedAt: new Date().toISOString(),
+                });
+              }}
+            />
+          </label>
         </section>
       </div>
     </div>

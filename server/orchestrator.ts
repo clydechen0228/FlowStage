@@ -7,6 +7,7 @@ import {
   buildIronSongEpisode1Project,
   parseDialogueScriptText,
   synthesizeMultiCastNarration,
+  synthesizeShotAlignedMultiCast,
 } from './comicSeries';
 import {
   invokeImageGeneration,
@@ -20,6 +21,7 @@ import {
   buildSrtFromStoryboardShots,
   composeMasterTimelineMp4,
   dimensionsForAspect,
+  extractLastFramePng,
   renderAnimationProgramToMp4,
   renderStillKeyframeToMp4,
   synthesizeGuideNarrationMp3,
@@ -300,10 +302,108 @@ export function listProjects(): Array<{
   });
 }
 
-export function createNextEpisodeInSeries(
+export async function generateSeasonArcAndMemory(
+  projectId: string,
+  totalEpisodes = 6,
+): Promise<{ project: StudioProject; sourceMode: 'live_ai' | 'local_studio'; model: string }> {
+  const project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+
+  const epNum = project.episodeNumber || 1;
+  const seriesTitle = project.seriesTitle || project.title.replace(/·\s*第\d+集.*$/, '').trim();
+  const existingLedger = project.seriesContinuity?.continuityLedger || [];
+  const shotSummary = project.storyboard
+    .map((s, i) => `镜${i + 1}(${s.timestamp}): ${s.visualScene} | 台词: ${s.spokenVoiceover}`)
+    .join('\n');
+
+  const systemPrompt = `你是顶级网剧/漫剧总编剧兼连续性总监（Showrunner）。请根据当前剧集内容，输出严格的 JSON：
+{
+  "seasonArc": [
+    { "episodeNumber": 1, "title": "集名", "summary": "本集核心冲突与推进（40-80字）", "cliffhanger": "结尾悬念钩子（20-40字）" }
+  ],
+  "continuityLedger": [
+    "已发生的连续性事实（例如：角色伤势、武器/弹药/装备损耗、当前所在地点、人物关系变化、已埋下的伏笔）"
+  ]
+}
+要求：
+1. seasonArc 必须生成 ${totalEpisodes} 集，第 ${epNum} 集需忠实反映当前剧集，后续集数层层递进、反转紧凑。
+2. continuityLedger 列出 5-8 条硬约束事实，确保写下一集时绝不穿帮。`;
+
+  const userPrompt = `剧名：${seriesTitle}（当前第 ${epNum} 集）
+核心设定：${project.premise}
+故事梗概：${project.screenplay.logline || project.premise}
+角色与核心道具：${project.screenplay.ingredients.map((i) => `${i.name}(${i.kind}): ${i.visualPrompt}`).join('；')}
+已有连续性记忆：${existingLedger.join('；') || '无'}
+当前分镜剧情：\n${shotSummary}`;
+
+  const aiRes = await invokeTextOrNull('writer_script', systemPrompt, userPrompt, {
+    json: true,
+    temperature: 0.6,
+    maxOutputTokens: 2200,
+  });
+
+  const parsed = aiRes
+    ? parseJsonResponse<{
+        seasonArc?: Array<{ episodeNumber?: number; title?: string; summary?: string; cliffhanger?: string }>;
+        continuityLedger?: string[];
+      }>(aiRes.text)
+    : null;
+
+  const fallbackArc = Array.from({ length: totalEpisodes }, (_, i) => ({
+    episodeNumber: i + 1,
+    title: i + 1 === epNum ? project.title : `${seriesTitle} · 第${i + 1}集`,
+    summary:
+      i + 1 === epNum
+        ? project.screenplay.logline || project.premise.slice(0, 80)
+        : `承接第${i}集结尾悬念，主角团队面对更大规模的危机与阵营博弈，逐步揭开核心秘密。`,
+    cliffhanger: `第${i + 1}集结尾出现意外强敌或关键线索反转，引出下一集高潮。`,
+  }));
+
+  const fallbackLedger = [
+    ...existingLedger,
+    `第${epNum}集结束位置与状态：${project.storyboard[project.storyboard.length - 1]?.visualScene?.slice(0, 60) || project.premise.slice(0, 60)}`,
+    `核心角色与标志装备已锁定，后续集数必须沿用当前 R2 角色定妆照与固定声线表。`,
+  ].slice(0, 10);
+
+  const seasonArc =
+    Array.isArray(parsed?.seasonArc) && parsed.seasonArc.length
+      ? parsed.seasonArc.map((ep, idx) => ({
+          episodeNumber: Number(ep.episodeNumber) || idx + 1,
+          title: String(ep.title || `${seriesTitle} · 第${idx + 1}集`),
+          summary: String(ep.summary || ''),
+          cliffhanger: String(ep.cliffhanger || ''),
+        }))
+      : project.seriesContinuity?.seasonArc?.length
+        ? project.seriesContinuity.seasonArc
+        : fallbackArc;
+
+  const continuityLedger =
+    Array.isArray(parsed?.continuityLedger) && parsed.continuityLedger.length
+      ? parsed.continuityLedger.map((x) => String(x).trim()).filter(Boolean)
+      : existingLedger.length
+        ? existingLedger
+        : fallbackLedger;
+
+  project.seriesTitle = seriesTitle;
+  project.episodeNumber = epNum;
+  project.seriesContinuity = {
+    seasonArc,
+    continuityLedger,
+    lastEpisodeFinalFrameArtifactId: project.seriesContinuity?.lastEpisodeFinalFrameArtifactId,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return {
+    project: saveProject(project),
+    sourceMode: aiRes ? 'live_ai' : 'local_studio',
+    model: aiRes?.model || 'flowstage-series-architect-v1',
+  };
+}
+
+export async function createNextEpisodeInSeries(
   sourceProjectId: string,
   input: { title?: string; premise?: string } = {},
-): StudioProject {
+): Promise<StudioProject> {
   const prev = getProject(sourceProjectId);
   if (!prev) throw new Error('PROJECT_NOT_FOUND');
 
@@ -325,10 +425,44 @@ export function createNextEpisodeInSeries(
     lastShot?.spokenVoiceover ? ` 上集结尾：「${lastShot.spokenVoiceover}」` : ''
   }`;
 
-  const nextTitle = (input.title || `${seriesTitle} · 第${nextEp}集`).trim();
+  // Extract Episode N's final shot last frame into R2 so Episode N+1 Shot 1 can visually chain from it
+  let lastEpisodeFinalFrameArtifactId: string | undefined;
+  if (lastShot?.activeTakeArtifactId) {
+    const vid = await ensureMediaBytes(lastShot.activeTakeArtifactId);
+    if (vid && vid.record.mimeType === 'video/mp4') {
+      const png = await extractLastFramePng(vid.bytes);
+      if (png) {
+        const dims = dimensionsForAspect(prev.aspectRatio);
+        const anchorArt = await saveMediaArtifactAndSync({
+          projectId: prev.id,
+          kind: 'image',
+          title: `第${prev.episodeNumber || 1}集片尾接力锚点帧`,
+          mimeType: 'image/png',
+          bytes: png,
+          width: dims.width,
+          height: dims.height,
+          sourceMode: 'live_ai',
+          model: 'ffmpeg-last-frame-relay',
+          metadata: { episodeRelayFrom: prev.id, episodeNumber: prev.episodeNumber || 1 },
+        });
+        lastEpisodeFinalFrameArtifactId = anchorArt.id;
+      }
+    }
+  }
+
+  const plannedNext = prev.seriesContinuity?.seasonArc?.find((e) => e.episodeNumber === nextEp);
+  const ledgerLines = prev.seriesContinuity?.continuityLedger || [];
+  const nextTitle = (input.title || plannedNext?.title || `${seriesTitle} · 第${nextEp}集`).trim();
+  const arcGuidance = plannedNext
+    ? `\n【全季大纲第${nextEp}集规划】${plannedNext.summary}（结尾钩子：${plannedNext.cliffhanger}）`
+    : '';
+  const ledgerGuidance = ledgerLines.length
+    ? `\n【连续性记忆硬约束】${ledgerLines.join('；')}`
+    : '';
+
   const nextPremise = (
     input.premise ||
-    `${recap}\n本集紧接上集结尾继续展开冲突与反转，保持原班主角、武器装备与场景视觉设定一致。`
+    `${recap}${arcGuidance}${ledgerGuidance}\n本集紧接上集结尾继续展开冲突与反转，保持原班主角定妆照、声线表、武器装备与场景视觉设定一致。`
   ).trim();
 
   const nextProject: StudioProject = {
@@ -338,6 +472,16 @@ export function createNextEpisodeInSeries(
     seriesTitle,
     episodeNumber: nextEp,
     previousEpisodeRecap: recap,
+    seriesContinuity: {
+      seasonArc: prev.seriesContinuity?.seasonArc || [],
+      continuityLedger: ledgerLines.length
+        ? [...ledgerLines]
+        : [
+            `承接第${prev.episodeNumber || 1}集结尾：${lastShot?.visualScene?.slice(0, 80) || prev.screenplay.logline}`,
+          ],
+      lastEpisodeFinalFrameArtifactId,
+      updatedAt: now,
+    },
     comicStyleMode: prev.comicStyleMode ?? true,
     genre: prev.genre,
     aspectRatio: prev.aspectRatio,
@@ -351,7 +495,7 @@ export function createNextEpisodeInSeries(
       emotionalArc: '',
       acts: [],
       fullScript: '',
-      // Inherit the entire Series Bible (characters, weapons, locations + already-generated reference artifactIds!)
+      // Inherit the entire Series Bible (characters, weapons, locations + already-generated R2 portrait artifactIds!)
       ingredients: prev.screenplay.ingredients.map((ing) => ({ ...ing })),
       generatedBy: 'series-inherited',
       updatedAt: now,
@@ -782,6 +926,32 @@ export async function generateIngredientReferenceImage(
   };
 }
 
+export async function generateAllIngredientArtifacts(projectId: string): Promise<{
+  project: StudioProject;
+  generatedCount: number;
+  skippedCount: number;
+}> {
+  let project = getProject(projectId);
+  if (!project) throw new Error('PROJECT_NOT_FOUND');
+  let generatedCount = 0;
+  let skippedCount = 0;
+
+  for (const ing of project.screenplay.ingredients) {
+    if (ing.artifactId) {
+      const existing = await ensureMediaBytes(ing.artifactId);
+      if (existing && existing.record.sourceMode !== 'local_studio') {
+        skippedCount++;
+        continue;
+      }
+    }
+    const res = await generateIngredientReferenceImage(projectId, ing.id);
+    project = res.project;
+    generatedCount++;
+  }
+
+  return { project: getProject(projectId)!, generatedCount, skippedCount };
+}
+
 // ============================================================================
 // STAGE 2: AI DIRECTOR CONCEPTION & STORYBOARD BREAKDOWN
 // ============================================================================
@@ -1079,23 +1249,61 @@ export async function generateShotKeyframe(
   const shot = project.storyboard[shotIndex];
   if (!shot) throw new Error('SHOT_NOT_FOUND');
 
-  // Gather bound Ingredient reference images for multimodal character/location locking
+  // Gather visual continuity anchors:
+  // 1) Last frame of previous shot (if sceneContinuity === 'continue_prev') or previous episode final frame (for Shot 1)
+  // 2) Bound Ingredient character/location portraits for multimodal identity locking
   const refImages: Array<{ bytes: Buffer; mimeType: string }> = [];
+  let relayAnchorNote = '';
+
+  if (slot === 'start' && shotIndex > 0 && shot.sceneContinuity === 'continue_prev') {
+    const prevShot = project.storyboard[shotIndex - 1];
+    if (prevShot?.activeTakeArtifactId) {
+      const prevVid = await ensureMediaBytes(prevShot.activeTakeArtifactId);
+      if (prevVid && prevVid.record.mimeType === 'video/mp4') {
+        const lastPng = await extractLastFramePng(prevVid.bytes);
+        if (lastPng) {
+          refImages.push({ bytes: lastPng, mimeType: 'image/png' });
+          relayAnchorNote =
+            `DIRECT CONTINUATION FROM PREVIOUS SHOT'S FINAL FRAME (Reference Image #1): seamlessly preserve the exact lighting temperature, rain/weather, background architecture, character wardrobe, and 180-degree screen direction from Reference Image #1.`;
+        }
+      }
+    } else if (prevShot?.startFrameArtifactId) {
+      const prevKf = await ensureMediaBytes(prevShot.startFrameArtifactId);
+      if (prevKf && prevKf.record.sourceMode !== 'local_studio') {
+        refImages.push({ bytes: prevKf.bytes, mimeType: prevKf.record.mimeType });
+        relayAnchorNote =
+          `DIRECT CONTINUATION FROM PREVIOUS SHOT (Reference Image #1): preserve exact lighting, setting, and character wardrobe.`;
+      }
+    }
+  } else if (slot === 'start' && shotIndex === 0 && project.seriesContinuity?.lastEpisodeFinalFrameArtifactId) {
+    const epAnchor = await ensureMediaBytes(project.seriesContinuity.lastEpisodeFinalFrameArtifactId);
+    if (epAnchor) {
+      refImages.push({ bytes: epAnchor.bytes, mimeType: epAnchor.record.mimeType });
+      relayAnchorNote =
+        `DIRECT CONTINUATION FROM PREVIOUS EPISODE'S FINAL FRAME (Reference Image #1): maintain exact character identity, lighting, and location continuity.`;
+    }
+  }
+
   for (const ingId of shot.ingredientIds) {
     const ing = project.screenplay.ingredients.find((i) => i.id === ingId);
     if (ing?.artifactId) {
       const media = await ensureMediaBytes(ing.artifactId);
-      if (media) refImages.push({ bytes: media.bytes, mimeType: media.record.mimeType });
+      if (media && media.record.sourceMode !== 'local_studio') {
+        refImages.push({ bytes: media.bytes, mimeType: media.record.mimeType });
+      }
     }
   }
 
   const basePrompt =
     shot.artDirection?.prompt ||
     compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
+  const blockingNote = shot.characterBlocking?.trim()
+    ? ` MULTI-CHARACTER SPATIAL BLOCKING (strict left/right/foreground placement): ${shot.characterBlocking.trim()}.`
+    : '';
   const framePrompt =
     slot === 'start'
-      ? `OPENING KEYFRAME of shot ${shotIndex + 1}: ${basePrompt}`
-      : `CLOSING KEYFRAME of shot ${shotIndex + 1} (after camera ${shot.cameraMotion} completes): ${basePrompt}`;
+      ? `OPENING KEYFRAME of shot ${shotIndex + 1}: ${relayAnchorNote ? `${relayAnchorNote} ` : ''}${basePrompt}${blockingNote}`
+      : `CLOSING KEYFRAME of shot ${shotIndex + 1} (after camera ${shot.cameraMotion} completes): ${basePrompt}${blockingNote}`;
 
   const generated = await invokeImageGeneration({
     prompt: framePrompt,
@@ -1458,8 +1666,11 @@ export async function generateProjectNarration(
   let model: string;
   let sourceMode: 'live_ai' | 'local_studio';
 
+  const hasShotDialogueTurns = project.storyboard.some((s) => Array.isArray(s.dialogueTurns) && s.dialogueTurns.some((t) => t.text?.trim()));
+  const voiceCastMap = project.audio.voiceCast || {};
+
   const parsedMultiCast =
-    project.audio.voiceMode === 'multi_cast'
+    !hasShotDialogueTurns && project.audio.voiceMode === 'multi_cast'
       ? project.audio.dialogueScript && project.audio.dialogueScript.length > 0
         ? project.audio.dialogueScript
         : parseDialogueScriptText(
@@ -1468,7 +1679,37 @@ export async function generateProjectNarration(
           )
       : [];
 
-  if (parsedMultiCast.length > 0) {
+  if (hasShotDialogueTurns) {
+    const slots = project.storyboard.map((s) => {
+      const explicitTurns = (s.dialogueTurns || [])
+        .filter((t) => t.text?.trim())
+        .map((t) => ({
+          speaker: t.speaker || '旁白',
+          voiceId: t.voiceId || voiceCastMap[t.speaker] || project.audio.voiceId || 'Charon',
+          text: t.text.trim(),
+        }));
+      if (explicitTurns.length > 0) {
+        return { durationSec: s.durationSec || 6, turns: explicitTurns };
+      }
+      const raw = (s.spokenVoiceover || '').trim();
+      if (!raw) return { durationSec: s.durationSec || 6, turns: [] };
+      const parsed = parseDialogueScriptText(raw, voiceCastMap);
+      return {
+        durationSec: s.durationSec || 6,
+        turns: parsed.map((p) => ({
+          speaker: p.speaker,
+          voiceId: p.voiceId || project.audio.voiceId || 'Charon',
+          text: p.text,
+        })),
+      };
+    });
+    const multi = await synthesizeShotAlignedMultiCast(slots);
+    bytes = multi.bytes;
+    durationSec = multi.durationSec;
+    srt = multi.srt;
+    model = multi.model;
+    sourceMode = multi.sourceMode;
+  } else if (parsedMultiCast.length > 0) {
     const shotDurations = project.storyboard.map((s) => s.durationSec || 6);
     const multi = await synthesizeMultiCastNarration(parsedMultiCast, shotDurations);
     bytes = multi.bytes;

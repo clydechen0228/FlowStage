@@ -422,6 +422,35 @@ export const DirectorStage: React.FC<{
                   </div>
                 )}
 
+                <div className="grid-2">
+                  <label className="field-label">
+                    镜头连续性（尾帧接力）
+                    <select
+                      className="select"
+                      value={shot.sceneContinuity || 'new_scene'}
+                      onChange={(e) =>
+                        patchShot(idx, {
+                          sceneContinuity: e.target.value as 'continue_prev' | 'new_scene',
+                        })
+                      }
+                    >
+                      <option value="new_scene">新场景 / 独立构图</option>
+                      <option value="continue_prev" disabled={idx === 0}>
+                        同场景尾帧接力（自动抽上一镜尾帧锁定光影与站位）
+                      </option>
+                    </select>
+                  </label>
+                  <label className="field-label">
+                    多人物空间站位与 180° 轴线
+                    <input
+                      className="input"
+                      value={shot.characterBlocking || ''}
+                      placeholder="例：前景左林默（侧身朝右）｜中景右教头（正面微惊）"
+                      onChange={(e) => patchShot(idx, { characterBlocking: e.target.value })}
+                    />
+                  </label>
+                </div>
+
                 <label className="field-label">
                   纯画面摄影描述（仅写可见主体、光线与动作，不含字幕指令）
                   <textarea
@@ -434,7 +463,7 @@ export const DirectorStage: React.FC<{
 
                 <div className="grid-2">
                   <label className="field-label">
-                    本镜口播 / 台词
+                    本镜口播 / 台词（单句）
                     <input
                       className="input"
                       value={shot.spokenVoiceover}
@@ -449,6 +478,112 @@ export const DirectorStage: React.FC<{
                       onChange={(e) => patchShot(idx, { onScreenText: e.target.value })}
                     />
                   </label>
+                </div>
+
+                {/* Same-shot multi-character alternating dialogue turns */}
+                <div className="stack-xs" style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 8 }}>
+                  <div className="row-between">
+                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      同镜多角色交替对白（可选 · 支持单镜内双人问答与分声线配音）
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ padding: '2px 8px', fontSize: 11.5 }}
+                      onClick={() => {
+                        const castNames = Object.keys(project.audio.voiceCast || {});
+                        const defaultSpeaker =
+                          castNames.find((n) => n !== '旁白') ||
+                          project.screenplay.ingredients.find((i) => i.kind === 'character')?.name ||
+                          '林默';
+                        const nextTurns = [
+                          ...(shot.dialogueTurns || []),
+                          {
+                            id: `turn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                            speaker: defaultSpeaker,
+                            voiceId: project.audio.voiceCast?.[defaultSpeaker],
+                            position: (shot.dialogueTurns?.length || 0) % 2 === 0 ? ('left' as const) : ('right' as const),
+                            text: '',
+                          },
+                        ];
+                        patchShot(idx, { dialogueTurns: nextTurns });
+                      }}
+                    >
+                      <Plus size={12} />
+                      新增角色对白轮次
+                    </button>
+                  </div>
+                  {(shot.dialogueTurns || []).map((turn, tIdx) => {
+                    const speakerOptions = Array.from(
+                      new Set([
+                        '旁白',
+                        ...Object.keys(project.audio.voiceCast || {}),
+                        ...project.screenplay.ingredients.filter((i) => i.kind === 'character').map((i) => i.name),
+                      ]),
+                    );
+                    return (
+                      <div key={turn.id} className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
+                        <select
+                          className="select"
+                          style={{ width: 96, padding: '4px 6px', fontSize: 11.5 }}
+                          value={turn.speaker}
+                          onChange={(e) => {
+                            const sp = e.target.value;
+                            const nextTurns = [...(shot.dialogueTurns || [])];
+                            nextTurns[tIdx] = { ...turn, speaker: sp, voiceId: project.audio.voiceCast?.[sp] };
+                            patchShot(idx, { dialogueTurns: nextTurns });
+                          }}
+                        >
+                          {speakerOptions.map((sp) => (
+                            <option key={sp} value={sp}>
+                              {sp}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          className="select"
+                          style={{ width: 74, padding: '4px 6px', fontSize: 11.5 }}
+                          value={turn.position || 'center'}
+                          onChange={(e) => {
+                            const nextTurns = [...(shot.dialogueTurns || [])];
+                            nextTurns[tIdx] = {
+                              ...turn,
+                              position: e.target.value as 'left' | 'center' | 'right' | 'offscreen',
+                            };
+                            patchShot(idx, { dialogueTurns: nextTurns });
+                          }}
+                        >
+                          <option value="left">画左</option>
+                          <option value="center">画中</option>
+                          <option value="right">画右</option>
+                          <option value="offscreen">画外</option>
+                        </select>
+                        <input
+                          className="input"
+                          style={{ flex: 1, minWidth: 140, padding: '4px 8px', fontSize: 12 }}
+                          placeholder="输入该角色本镜台词…"
+                          value={turn.text}
+                          onChange={(e) => {
+                            const nextTurns = [...(shot.dialogueTurns || [])];
+                            nextTurns[tIdx] = { ...turn, text: e.target.value };
+                            patchShot(idx, { dialogueTurns: nextTurns });
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ padding: '2px 6px' }}
+                          aria-label="删除对白轮次"
+                          onClick={() => {
+                            const nextTurns = (shot.dialogueTurns || []).filter((_, i) => i !== tIdx);
+                            patchShot(idx, { dialogueTurns: nextTurns });
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </article>
             );

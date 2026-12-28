@@ -1096,3 +1096,44 @@ export async function composeMasterTimelineMp4(input: {
     await rm(work, { recursive: true, force: true });
   }
 }
+
+/**
+ * Extract the final video frame of an MP4 clip as a PNG buffer so it can anchor the
+ * next continuous-scene shot (or Episode N+1 Shot 1) for seamless visual continuity.
+ */
+export async function extractLastFramePng(mp4Bytes: Buffer): Promise<Buffer | null> {
+  const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-lastframe-'));
+  try {
+    const inPath = path.join(work, 'clip.mp4');
+    const outPath = path.join(work, 'last.png');
+    await writeFile(inPath, mp4Bytes);
+    await execFileAsync(
+      FFMPEG_BIN,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-sseof',
+        '-0.2',
+        '-i',
+        inPath,
+        '-vframes',
+        '1',
+        '-q:v',
+        '2',
+        '-y',
+        outPath,
+      ],
+      { timeout: 25000 },
+    );
+    const png = await readFile(outPath);
+    return png.length > 512 ? png : null;
+  } catch (err) {
+    console.warn('[MediaRenderer] extractLastFramePng failed:', err instanceof Error ? err.message : String(err));
+    return null;
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+

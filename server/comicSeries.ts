@@ -263,6 +263,281 @@ export async function synthesizeMultiCastNarration(
   }
 }
 
+export interface ShotVoiceSlot {
+  durationSec: number;
+  turns: Array<{ speaker: string; voiceId: string; text: string }>;
+}
+
+/**
+ * Synthesize per-shot multi-character alternating dialogue turns strictly aligned to each
+ * shot's timeline window [shotStart, shotStart + durationSec], emitting per-turn SRT subtitles.
+ */
+export async function synthesizeShotAlignedMultiCast(
+  slots: ShotVoiceSlot[],
+): Promise<{
+  bytes: Buffer;
+  durationSec: number;
+  srt: string;
+  model: string;
+  sourceMode: 'live_ai' | 'local_studio';
+}> {
+  const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-shotcast-'));
+  try {
+    const shotSegPaths: string[] = [];
+    const srtBlocks: string[] = [];
+    let cursor = 0;
+    let srtIdx = 1;
+    let liveCount = 0;
+    let totalTurns = 0;
+    let lastLiveModel = '';
+
+    for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+      const slot = slots[sIdx];
+      const slotDur = Math.max(2, Number(slot.durationSec) || 6);
+      const turns = (slot.turns || []).filter((t) => t.text?.trim());
+      const shotFile = path.join(work, `shot-${sIdx}.mp3`);
+
+      if (!turns.length) {
+        await execFileAsync(
+          FFMPEG_BIN,
+          [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-nostdin',
+            '-f',
+            'lavfi',
+            '-i',
+            'anullsrc=r=44100:cl=stereo',
+            '-t',
+            String(slotDur),
+            '-c:a',
+            'libmp3lame',
+            '-b:a',
+            '160k',
+            '-y',
+            shotFile,
+          ],
+          { timeout: 15000 },
+        );
+        shotSegPaths.push(shotFile);
+        cursor += slotDur;
+        continue;
+      }
+
+      const turnFiles: Array<{ path: string; dur: number; speaker: string; text: string }> = [];
+      for (let tIdx = 0; tIdx < turns.length; tIdx++) {
+        const turn = turns[tIdx];
+        totalTurns++;
+        const rawTurnPath = path.join(work, `s${sIdx}-t${tIdx}.mp3`);
+        const styleHint =
+          turn.speaker === '旁白'
+            ? '沉稳厚重的影视史诗旁白男声，语速平稳自然，富有画面感'
+            : `角色「${turn.speaker}」现场影视对白，情绪克制坚定、自然口语化不僵硬`;
+
+        const live = await invokeTtsOrNull({
+          text: turn.text,
+          voiceId: turn.voiceId || 'Aoede',
+          styleHint,
+        });
+
+        let rawDur = 0;
+        if (live) {
+          await writeFile(rawTurnPath, live.bytes);
+          rawDur = live.durationSec;
+          liveCount++;
+          lastLiveModel = live.model;
+        } else {
+          const estDur = Math.max(1.6, Math.min(4.2, Math.round((turn.text.length / 4.4) * 10) / 10));
+          const pitch = SPEAKER_GUIDE_PITCH_HZ[turn.voiceId] || 220;
+          await execFileAsync(
+            FFMPEG_BIN,
+            [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-nostdin',
+              '-f',
+              'lavfi',
+              '-i',
+              `sine=frequency=${pitch}:duration=${estDur}`,
+              '-af',
+              'volume=0.04,tremolo=f=4.5:d=0.65,afade=t=in:st=0:d=0.1',
+              '-c:a',
+              'libmp3lame',
+              '-b:a',
+              '160k',
+              '-y',
+              rawTurnPath,
+            ],
+            { timeout: 20000 },
+          );
+          rawDur = await probeMediaDuration(rawTurnPath);
+        }
+        turnFiles.push({ path: rawTurnPath, dur: rawDur, speaker: turn.speaker, text: turn.text.trim() });
+      }
+
+      // Concatenate turns inside this shot with 0.14s conversational beat
+      const turnConcatList: string[] = [];
+      const beatSec = 0.14;
+      for (let tIdx = 0; tIdx < turnFiles.length; tIdx++) {
+        turnConcatList.push(`file '${turnFiles[tIdx].path.replace(/'/g, "'\\''")}'`);
+        if (tIdx < turnFiles.length - 1) {
+          const beatPath = path.join(work, `s${sIdx}-beat-${tIdx}.mp3`);
+          await execFileAsync(
+            FFMPEG_BIN,
+            [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-nostdin',
+              '-f',
+              'lavfi',
+              '-i',
+              'anullsrc=r=44100:cl=stereo',
+              '-t',
+              String(beatSec),
+              '-c:a',
+              'libmp3lame',
+              '-b:a',
+              '160k',
+              '-y',
+              beatPath,
+            ],
+            { timeout: 15000 },
+          );
+          turnConcatList.push(`file '${beatPath.replace(/'/g, "'\\''")}'`);
+        }
+      }
+
+      const rawShotCombo = path.join(work, `shot-combo-${sIdx}.mp3`);
+      if (turnFiles.length === 1) {
+        await writeFile(rawShotCombo, await readFile(turnFiles[0].path));
+      } else {
+        const listF = path.join(work, `shot-list-${sIdx}.txt`);
+        await writeFile(listF, turnConcatList.join('\n'), 'utf8');
+        await execFileAsync(
+          FFMPEG_BIN,
+          [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-nostdin',
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            listF,
+            '-c:a',
+            'libmp3lame',
+            '-b:a',
+            '160k',
+            '-y',
+            rawShotCombo,
+          ],
+          { timeout: 25000 },
+        );
+      }
+
+      const totalRaw = turnFiles.reduce((a, b) => a + b.dur, 0) + Math.max(0, turnFiles.length - 1) * beatSec;
+      const leadInSec = 0.12;
+      const maxSpeechDur = Math.max(1.2, slotDur - leadInSec - 0.12);
+      const speedFactor = totalRaw > maxSpeechDur ? Math.min(1.32, totalRaw / maxSpeechDur) : 1.0;
+
+      const afParts = [
+        'aresample=44100',
+        'aformat=channel_layouts=stereo',
+        ...(speedFactor > 1.01 ? [`atempo=${speedFactor.toFixed(3)}`] : []),
+        `adelay=${Math.round(leadInSec * 1000)}|${Math.round(leadInSec * 1000)}`,
+        'apad',
+      ];
+      await execFileAsync(
+        FFMPEG_BIN,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-nostdin',
+          '-i',
+          rawShotCombo,
+          '-af',
+          afParts.join(','),
+          '-t',
+          String(slotDur),
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '160k',
+          '-y',
+          shotFile,
+        ],
+        { timeout: 25000 },
+      );
+      shotSegPaths.push(shotFile);
+
+      // Emit exact per-turn SRT cues inside [cursor, cursor + slotDur]
+      let turnCursor = cursor + leadInSec;
+      for (const tf of turnFiles) {
+        const fittedDur = tf.dur / speedFactor;
+        const tStart = turnCursor;
+        const tEnd = Math.min(cursor + slotDur - 0.06, tStart + fittedDur);
+        const subText = tf.speaker === '旁白' ? tf.text : `${tf.speaker}：${tf.text}`;
+        srtBlocks.push(
+          `${srtIdx++}\n${formatSrtTime(tStart)} --> ${formatSrtTime(Math.max(tStart + 0.4, tEnd))}\n${subText}`,
+        );
+        turnCursor = tEnd + beatSec / speedFactor;
+      }
+      cursor += slotDur;
+    }
+
+    const masterList = path.join(work, 'master-concat.txt');
+    await writeFile(
+      masterList,
+      shotSegPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
+      'utf8',
+    );
+    const outPath = path.join(work, 'shotcast.mp3');
+    await execFileAsync(
+      FFMPEG_BIN,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        masterList,
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '160k',
+        '-y',
+        outPath,
+      ],
+      { timeout: 45000 },
+    );
+
+    const bytes = await readFile(outPath);
+    const durationSec = await probeMediaDuration(outPath);
+    return {
+      bytes,
+      durationSec,
+      srt: srtBlocks.join('\n\n') + '\n',
+      model:
+        liveCount > 0
+          ? `${lastLiveModel} (逐镜多角色对白 ${totalTurns} 句)`
+          : `flowstage-shotcast-guide (${totalTurns} 句)`,
+      sourceMode: liveCount > 0 ? 'live_ai' : 'local_studio',
+    };
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
 /**
  * 60-second (10-shot x 6s) serialized dynamic comic drama inspired by "持械入宋":
  * 《铁火入汴梁 · 第1集：雨夜惊雷》

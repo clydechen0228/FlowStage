@@ -335,6 +335,29 @@ export const App: React.FC = () => {
                     setToast(`已生成 Ingredient 参考定妆图（引擎：${res.model}）。`);
                   })
                 }
+                onGenerateAllIngredients={() =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/ingredients/generate-all`, {
+                      method: 'POST',
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(
+                      `全员定妆照已永久锁定到 Cloudflare R2（新生成 ${res.generatedCount} 张，保留已有 ${res.skippedCount} 张）。`,
+                    );
+                  })
+                }
+                onGenerateSeasonArc={() =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${project.id}/series/generate-arc`, {
+                      method: 'POST',
+                      body: JSON.stringify({ totalEpisodes: 6 }),
+                    });
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                    setToast(`已生成 6 集全季大纲与连续性记忆账本（引擎：${res.model}）。`);
+                  })
+                }
                 onNextStage={() => setStage('director')}
               />
             )}

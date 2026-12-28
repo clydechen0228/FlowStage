@@ -27,9 +27,11 @@ import {
   createNewProject,
   createNextEpisodeInSeries,
   ensureSeedProject,
+  generateAllIngredientArtifacts,
   generateIngredientReferenceImage,
   generateProjectNarration,
   generateProjectScore,
+  generateSeasonArcAndMemory,
   generateShotKeyframe,
   generateShotVideoTake,
   getBatchStatus,
@@ -218,12 +220,31 @@ app.post('/api/projects', (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/next-episode', (req, res) => {
+app.post('/api/projects/:id/next-episode', async (req, res) => {
   try {
-    const created = createNextEpisodeInSeries(req.params.id, req.body || {});
+    const created = await createNextEpisodeInSeries(req.params.id, req.body || {});
     res.json(created);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'NEXT_EPISODE_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/series/generate-arc', async (req, res) => {
+  try {
+    const totalEpisodes = Math.max(3, Math.min(12, Number(req.body?.totalEpisodes) || 6));
+    const out = await generateSeasonArcAndMemory(req.params.id, totalEpisodes);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'SEASON_ARC_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/ingredients/generate-all', async (req, res) => {
+  try {
+    const out = await generateAllIngredientArtifacts(req.params.id);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'INGREDIENTS_BATCH_FAILED' });
   }
 });
 
