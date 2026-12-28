@@ -617,6 +617,7 @@ export async function invokeVeoVideoOrNull(input: {
 export async function invokeTtsOrNull(input: {
   text: string;
   voiceId: string;
+  styleHint?: string;
 }): Promise<{ bytes: Buffer; durationSec: number; srt: string; model: string; sourceMode: 'live_ai' } | null> {
   const mcpTts = await invokeExternalMcpTtsOrNull(input);
   if (mcpTts) {
@@ -701,9 +702,14 @@ export async function invokeTtsOrNull(input: {
             httpOptions: { apiVersion: 'v1beta', ...(baseUrl ? { baseUrl } : {}) },
           });
           const voiceName = (input.voiceId || 'Aoede').replace(/^gemini:/i, '').split('-')[0] || 'Aoede';
+          const cleanSpoken = (input.text || '').replace(/^【[^】]+】\s*/, '').trim();
+          const styleLine = input.styleHint
+            ? `情绪与演绎风格：${input.styleHint}。`
+            : '情绪与演绎风格：沉稳克制、富有电影史诗感与真实呼吸感的标准普通话配音。';
+          const ttsPrompt = `请作为专业影视配音演员，只朗读下方原文台词，绝对不要读出指令、角色名或添加任何解释。${styleLine}\n\n${cleanSpoken}`;
           const res = await ai.models.generateContent({
             model: profile.model,
-            contents: input.text,
+            contents: ttsPrompt,
             config: {
               responseModalities: ['AUDIO'],
               speechConfig: {

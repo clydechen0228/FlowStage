@@ -1202,9 +1202,20 @@ Return JSON {"program": AnimationProgram}.`,
     mp4Bytes = await renderAnimationProgramToMp4(program, shot.durationSec, 24);
     if (!usedModel) usedModel = 'flowstage-svg-24fps-engine';
   } else if (shot.productionRoute === 'veo_video') {
-    const veoPrompt =
+    const baseVeoPrompt =
       shot.artDirection?.veoFlowPrompt ||
       compileGoogleFlowVeoPrompt(shot, project.conception, project.screenplay.ingredients, project.aspectRatio);
+    let veoPrompt = baseVeoPrompt;
+    if (!/Native Audio/i.test(veoPrompt)) {
+      const rawSpoken = (shot.spokenVoiceover || '').trim();
+      const isNarratorOnly = /^【\s*(旁白|解说|画外音|Narrator)\s*】/i.test(rawSpoken);
+      const cleanDialogue = rawSpoken.replace(/^【[^】]+】\s*/, '').trim();
+      const foleyHint = (shot.soundEffect || '').trim();
+      veoPrompt +=
+        cleanDialogue && !isNarratorOnly
+          ? ` Native Audio & Mandarin Dialogue: The character speaks clearly in natural, expressive Mandarin Chinese with accurate lip-sync and emotional delivery: "${cleanDialogue}". Background foley & sound design: ${foleyHint || 'realistic cinematic environment ambience, footsteps, wind, and atmospheric SFX'}.`
+          : ` Native Audio & Cinematic Sound Design: Rich realistic foley and ambient sound (${foleyHint || 'cinematic environment ambience, rain, wind, cloth and motion foley'}); no random chatter.`;
+    }
     let startMedia = shot.startFrameArtifactId ? await ensureMediaBytes(shot.startFrameArtifactId) : null;
     if (startMedia && startMedia.record.sourceMode === 'local_studio') {
       // Previously fell back to a local wireframe plate (e.g. during 402/quota); try upgrading to a real AI keyframe first
@@ -1458,7 +1469,8 @@ export async function generateProjectNarration(
       : [];
 
   if (parsedMultiCast.length > 0) {
-    const multi = await synthesizeMultiCastNarration(parsedMultiCast);
+    const shotDurations = project.storyboard.map((s) => s.durationSec || 6);
+    const multi = await synthesizeMultiCastNarration(parsedMultiCast, shotDurations);
     bytes = multi.bytes;
     durationSec = multi.durationSec;
     srt = multi.srt;
@@ -1711,7 +1723,10 @@ export async function composeProjectMasterVideo(
 
   const narrationMedia = project.audio.narrationArtifactId ? await ensureMediaBytes(project.audio.narrationArtifactId) : null;
   const bgmMedia = project.audio.musicArtifactId ? await ensureMediaBytes(project.audio.musicArtifactId) : null;
-  const srtText = project.audio.srtSubtitles || buildSrtFromStoryboardShots(project.storyboard);
+  const srtText =
+    project.audio.narrationMixMode === 'video_first'
+      ? buildSrtFromStoryboardShots(project.storyboard)
+      : project.audio.srtSubtitles || buildSrtFromStoryboardShots(project.storyboard);
 
   const rendered = await composeMasterTimelineMp4({
     shots: project.storyboard,

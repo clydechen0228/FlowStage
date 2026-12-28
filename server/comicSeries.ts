@@ -67,6 +67,7 @@ export function parseDialogueScriptText(
  */
 export async function synthesizeMultiCastNarration(
   lines: DialogueLine[],
+  shotDurations?: number[],
 ): Promise<{
   bytes: Buffer;
   durationSec: number;
@@ -75,6 +76,7 @@ export async function synthesizeMultiCastNarration(
   sourceMode: 'live_ai' | 'local_studio';
 }> {
   const work = await mkdtemp(path.join(os.tmpdir(), 'flowstage-multicast-'));
+  const lockToShots = Array.isArray(shotDurations) && shotDurations.length === lines.length;
   try {
     const segPaths: string[] = [];
     const srtBlocks: string[] = [];
@@ -84,21 +86,27 @@ export async function synthesizeMultiCastNarration(
 
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
+      const rawFile = path.join(work, `raw-${i}.mp3`);
       const segFile = path.join(work, `line-${i}.mp3`);
-      let dur = 0;
+      let rawDur = 0;
+
+      const styleHint = line.speaker === '旁白'
+        ? '沉稳厚重的影视史诗旁白男声，语速平稳自然，富有画面感'
+        : `角色「${line.speaker}」现场影视对白，情绪克制坚定、自然口语化不僵硬`;
 
       const live = await invokeTtsOrNull({
         text: line.text,
         voiceId: line.voiceId || 'Aoede',
+        styleHint,
       });
 
       if (live) {
-        await writeFile(segFile, live.bytes);
-        dur = live.durationSec;
+        await writeFile(rawFile, live.bytes);
+        rawDur = live.durationSec;
         liveCount += 1;
         lastLiveModel = live.model;
       } else {
-        const estDur = Math.max(2.6, Math.min(6.2, Math.round((line.text.length / 4.2) * 10) / 10));
+        const estDur = Math.max(2.4, Math.min(5.5, Math.round((line.text.length / 4.2) * 10) / 10));
         const pitch = SPEAKER_GUIDE_PITCH_HZ[line.voiceId] || 220;
         await execFileAsync(
           FFMPEG_BIN,
@@ -118,24 +126,29 @@ export async function synthesizeMultiCastNarration(
             '-b:a',
             '160k',
             '-y',
-            segFile,
+            rawFile,
           ],
           { timeout: 20000 },
         );
-        dur = await probeMediaDuration(segFile);
+        rawDur = await probeMediaDuration(rawFile);
       }
 
-      segPaths.push(segFile);
-      const start = cursor;
-      const end = cursor + dur;
-      srtBlocks.push(
-        `${i + 1}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n【${line.speaker}】${line.text}`,
-      );
-      cursor = end;
+      const cleanSubtitle =
+        line.speaker === '旁白' ? line.text : `${line.speaker}：${line.text}`;
 
-      // Add a crisp 0.22s dramatic pause between speakers
-      if (i < lines.length - 1) {
-        const pauseFile = path.join(work, `pause-${i}.mp3`);
+      if (lockToShots) {
+        const slotDur = Math.max(2, Number(shotDurations![i]) || 6);
+        const leadInSec = 0.15;
+        const maxSpeechDur = Math.max(1.2, slotDur - leadInSec - 0.15);
+        const speedFactor = rawDur > maxSpeechDur ? Math.min(1.28, rawDur / maxSpeechDur) : 1.0;
+        const fittedDur = rawDur / speedFactor;
+        const afParts = [
+          'aresample=44100',
+          'aformat=channel_layouts=stereo',
+          ...(speedFactor > 1.01 ? [`atempo=${speedFactor.toFixed(3)}`] : []),
+          `adelay=${Math.round(leadInSec * 1000)}|${Math.round(leadInSec * 1000)}`,
+          'apad',
+        ];
         await execFileAsync(
           FFMPEG_BIN,
           [
@@ -143,23 +156,66 @@ export async function synthesizeMultiCastNarration(
             '-loglevel',
             'error',
             '-nostdin',
-            '-f',
-            'lavfi',
             '-i',
-            'anullsrc=r=44100:cl=stereo',
+            rawFile,
+            '-af',
+            afParts.join(','),
             '-t',
-            '0.22',
+            String(slotDur),
             '-c:a',
             'libmp3lame',
             '-b:a',
             '160k',
             '-y',
-            pauseFile,
+            segFile,
           ],
-          { timeout: 15000 },
+          { timeout: 25000 },
         );
-        segPaths.push(pauseFile);
-        cursor += 0.22;
+        segPaths.push(segFile);
+        const start = cursor + leadInSec;
+        const end = Math.min(cursor + slotDur - 0.08, start + fittedDur);
+        srtBlocks.push(
+          `${i + 1}\n${formatSrtTime(start)} --> ${formatSrtTime(Math.max(start + 0.5, end))}\n${cleanSubtitle}`,
+        );
+        cursor += slotDur;
+      } else {
+        await writeFile(segFile, await readFile(rawFile));
+        segPaths.push(segFile);
+        const start = cursor;
+        const end = cursor + rawDur;
+        srtBlocks.push(
+          `${i + 1}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${cleanSubtitle}`,
+        );
+        cursor = end;
+
+        // Add a crisp 0.22s dramatic pause between speakers
+        if (i < lines.length - 1) {
+          const pauseFile = path.join(work, `pause-${i}.mp3`);
+          await execFileAsync(
+            FFMPEG_BIN,
+            [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-nostdin',
+              '-f',
+              'lavfi',
+              '-i',
+              'anullsrc=r=44100:cl=stereo',
+              '-t',
+              '0.22',
+              '-c:a',
+              'libmp3lame',
+              '-b:a',
+              '160k',
+              '-y',
+              pauseFile,
+            ],
+            { timeout: 15000 },
+          );
+          segPaths.push(pauseFile);
+          cursor += 0.22;
+        }
       }
     }
 

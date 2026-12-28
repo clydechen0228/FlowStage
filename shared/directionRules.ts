@@ -113,11 +113,21 @@ export function compileGoogleFlowVeoPrompt(
     .join(' ')
     .trim();
 
+  const rawSpoken = (shot.spokenVoiceover || '').trim();
+  const isNarratorOnly = /^【\s*(旁白|解说|画外音|Narrator)\s*】/i.test(rawSpoken);
+  const cleanDialogue = rawSpoken.replace(/^【[^】]+】\s*/, '').trim();
+  const foleyHint = (shot.soundEffect || '').trim();
+  const audioDirection =
+    cleanDialogue && !isNarratorOnly
+      ? `Native Audio & Mandarin Dialogue: The character speaks clearly in natural, expressive Mandarin Chinese with accurate lip-sync and emotional delivery: "${cleanDialogue}". Background foley & sound design: ${foleyHint || 'realistic cinematic environment ambience, footsteps, wind, and atmospheric sound effects'}.`
+      : `Native Audio & Cinematic Sound Design: Rich, immersive realistic foley and ambient sound (${foleyHint || 'heavy atmospheric ambience, realistic environment sounds, subtle cloth and motion foley'}); no random background chatter or off-screen voiceover.`;
+
   return [
     `Cinematic ${aspectRatio === '16:9' ? 'widescreen 16:9' : 'vertical 9:16'} film shot (${shot.durationSec}s).`,
     `Shot framing: ${shot.shotSize}, lens ${shot.lens || '35mm anamorphic prime'}.`,
     `Camera direction: ${cam.flowPrompt}.`,
     `Scene action & composition: ${cleanVisual}.`,
+    audioDirection,
     ingredientAnchor ? `Consistent Flow Ingredients: ${ingredientAnchor}.` : '',
     `Visual style & color script: ${conception.visualStyle}; palette ${conception.colorPalette}.`,
     `Physically grounded motion, natural gravity and contact shadows. No on-screen text, subtitles, watermarks, logos, split-screen borders, or poster typography.`,
