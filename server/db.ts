@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { MediaArtifactRecord } from '../shared/studioTypes';
 import { cloudListMediaMetadata, cloudReadMediaArtifact, cloudSaveMediaArtifact } from './cloudStore';
+import { isR2PersistenceActive, r2ListMediaMetadata, r2ReadMediaArtifact, r2SaveMediaArtifact } from './r2Store';
 
 const DATA_ROOT = path.resolve(
   process.env.FLOWSTAGE_DATA_DIR ||
@@ -251,8 +252,9 @@ function upsertMediaMetadataRow(record: MediaArtifactRecord): void {
 }
 
 /**
- * Save media locally (SQLite + disk) AND permanently sync its binary chunks to Firestore
- * so all generated shots, audio, and master renders survive Cloud Run restarts & deploys.
+ * Save media locally (SQLite + disk) AND permanently sync its full binary to Cloudflare R2
+ * (or fallback to Firestore chunks only when R2 is not configured).
+ * Survives Cloud Run restarts, scale-to-zero, and new revision deployments without hitting Firestore limits.
  */
 export async function saveMediaArtifactAndSync(input: {
   projectId: string;
@@ -268,7 +270,11 @@ export async function saveMediaArtifactAndSync(input: {
   metadata?: Record<string, unknown>;
 }): Promise<MediaArtifactRecord> {
   const record = saveMediaArtifact(input);
-  await cloudSaveMediaArtifact(record, input.bytes);
+  if (isR2PersistenceActive()) {
+    await r2SaveMediaArtifact(record, input.bytes);
+  } else {
+    await cloudSaveMediaArtifact(record, input.bytes);
+  }
   return record;
 }
 
@@ -279,7 +285,8 @@ const inflightCloudMediaReads = new Map<
 
 /**
  * Read media bytes from local cache first; on miss (e.g. after Cloud Run revision rollout),
- * transparently restore the full binary from Firestore and cache it locally for instant replay.
+ * transparently restore the full binary from Cloudflare R2 (or legacy Firestore with auto-migration to R2)
+ * and cache it locally for instant replay.
  */
 export async function ensureMediaBytes(
   id: string,
@@ -292,6 +299,25 @@ export async function ensureMediaBytes(
 
   const promise = (async () => {
     try {
+      // 1. Primary: Cloudflare R2 Object Storage
+      if (isR2PersistenceActive()) {
+        const fromR2 = await r2ReadMediaArtifact(id);
+        if (fromR2) {
+          const existingMeta = getMediaArtifact(id);
+          const record: MediaArtifactRecord = {
+            ...(existingMeta || fromR2.record),
+            ...fromR2.record,
+            id,
+            filename: fromR2.record.filename || existingMeta?.filename || `${id}.${extForMime(fromR2.record.mimeType)}`,
+          };
+          const filePath = path.join(MEDIA_DIR, path.basename(record.filename));
+          writeFileSync(filePath, fromR2.bytes);
+          upsertMediaMetadataRow(record);
+          return { record, bytes: fromR2.bytes, filePath };
+        }
+      }
+
+      // 2. Legacy fallback: Firestore chunked blobs (auto-migrates to R2 on read!)
       const cloud = await cloudReadMediaArtifact(id);
       if (!cloud) return null;
       const record: MediaArtifactRecord = {
@@ -314,6 +340,9 @@ export async function ensureMediaBytes(
       const filePath = path.join(MEDIA_DIR, path.basename(record.filename));
       writeFileSync(filePath, cloud.bytes);
       upsertMediaMetadataRow(record);
+      if (isR2PersistenceActive()) {
+        void r2SaveMediaArtifact(record, cloud.bytes);
+      }
       return { record, bytes: cloud.bytes, filePath };
     } finally {
       inflightCloudMediaReads.delete(id);
@@ -325,15 +354,24 @@ export async function ensureMediaBytes(
 }
 
 /**
- * Hydrate media_artifacts metadata rows from Firestore on server boot so project artifact
- * lists immediately reflect all persisted media even before individual binaries are streamed.
+ * Hydrate media_artifacts metadata rows from Cloudflare R2 and Firestore on server boot
+ * so project artifact lists immediately reflect all persisted media across deployments.
  */
 export async function hydrateMediaMetadataFromCloud(): Promise<void> {
-  const items = await cloudListMediaMetadata();
-  if (!items.length) return;
-  for (const item of items) {
-    const existing = getMediaArtifact(item.id);
-    if (!existing) {
+  const [r2Items, fsItems] = await Promise.all([
+    isR2PersistenceActive() ? r2ListMediaMetadata() : Promise.resolve([]),
+    cloudListMediaMetadata(),
+  ]);
+
+  let count = 0;
+  for (const item of r2Items) {
+    if (!getMediaArtifact(item.id)) {
+      upsertMediaMetadataRow(item);
+      count++;
+    }
+  }
+  for (const item of fsItems) {
+    if (!getMediaArtifact(item.id)) {
       upsertMediaMetadataRow({
         id: item.id,
         projectId: item.projectId,
@@ -351,8 +389,11 @@ export async function hydrateMediaMetadataFromCloud(): Promise<void> {
         metadata: item.metadata,
         createdAt: item.createdAt,
       });
+      count++;
     }
   }
-  console.log(`[CloudStore] Hydrated ${items.length} media artifact metadata records from Firestore.`);
+  console.log(
+    `[CloudStore] Hydrated ${count} media artifact metadata records (R2: ${r2Items.length}, Firestore legacy: ${fsItems.length}).`,
+  );
 }
 

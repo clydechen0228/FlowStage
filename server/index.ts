@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { db, ensureMediaBytes, hydrateMediaMetadataFromCloud, listProjectArtifacts, saveMediaArtifactAndSync } from './db';
 import { isCloudPersistenceActive } from './cloudStore';
+import { isR2PersistenceActive } from './r2Store';
 import { buildZipBuffer } from './zipBuilder';
 import {
   checkProfileConnection,
@@ -70,6 +71,7 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     studio: 'FlowStage',
     cloudPersistence: isCloudPersistenceActive(),
+    r2MediaPersistence: isR2PersistenceActive(),
     modelConfigVersion: version,
     profileCount: configuration.profiles.length,
     mcp: MCP_SERVER_INFO,
