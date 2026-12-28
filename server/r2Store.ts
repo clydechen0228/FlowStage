@@ -112,3 +112,69 @@ export async function r2ListMediaMetadata(): Promise<MediaArtifactRecord[]> {
     return [];
   }
 }
+
+export async function r2WriteDoc(collectionName: string, docId: string, data: Record<string, unknown>): Promise<boolean> {
+  const cfg = getR2Config();
+  if (!cfg) return false;
+  try {
+    const resp = await fetch(
+      `${cfg.url}/docs/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ...data, _syncedAt: new Date().toISOString() }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (!resp.ok) {
+      console.warn(`[R2Store] Write doc ${collectionName}/${docId} HTTP ${resp.status}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(`[R2Store] Write doc ${collectionName}/${docId} failed:`, err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+export async function r2DeleteDoc(collectionName: string, docId: string): Promise<boolean> {
+  const cfg = getR2Config();
+  if (!cfg) return false;
+  try {
+    const resp = await fetch(
+      `${cfg.url}/docs/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${cfg.token}` },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function r2ReadCollection(
+  collectionName: string,
+): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  const cfg = getR2Config();
+  if (!cfg) return [];
+  try {
+    const resp = await fetch(`${cfg.url}/docs/${encodeURIComponent(collectionName)}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${cfg.token}` },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!resp.ok) return [];
+    const body = (await resp.json()) as { items?: Array<{ id: string; data: Record<string, any> }> };
+    return Array.isArray(body.items) ? body.items : [];
+  } catch (err) {
+    console.warn(`[R2Store] Read collection ${collectionName} failed:`, err instanceof Error ? err.message : String(err));
+    return [];
+  }
+}
+

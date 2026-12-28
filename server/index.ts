@@ -604,7 +604,10 @@ const port = Number(process.env.PORT || 8080);
 const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
 if (process.env.NODE_ENV !== 'test') {
-  Promise.all([hydrateModelsAndSkillsFromCloud(), hydrateProjectsFromCloud(), hydrateMediaMetadataFromCloud()])
+  (async () => {
+    await Promise.all([hydrateModelsAndSkillsFromCloud(), hydrateMediaMetadataFromCloud()]);
+    await hydrateProjectsFromCloud();
+  })()
     .catch((err) => console.warn('[CloudStore] Startup hydrate skipped:', err instanceof Error ? err.message : String(err)))
     .finally(() => {
       ensureSeedProject();

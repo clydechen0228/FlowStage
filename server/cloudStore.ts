@@ -3,6 +3,7 @@ import path from 'node:path';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { isR2PersistenceActive, r2DeleteDoc, r2ReadCollection, r2WriteDoc } from './r2Store';
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -86,20 +87,23 @@ function withFastTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 export async function cloudWriteDoc(collectionName: string, docId: string, data: Record<string, unknown>): Promise<void> {
+  const payload = { ...data, _syncedAt: new Date().toISOString() };
+  // 1. Primary: Cloudflare R2 JSON document store (no daily free-tier write quota lockouts!)
+  if (isR2PersistenceActive()) {
+    await r2WriteDoc(collectionName, docId, payload);
+  }
+  // 2. Secondary mirror: Firestore (best-effort, fail-fast on quota)
   const fs = getCloudFirestore();
   if (!fs || Date.now() < firestoreWriteQuotaTrippedUntil) return;
   try {
     await withFastTimeout(
-      fs.collection(collectionName).doc(docId).set(
-        { ...data, _syncedAt: new Date().toISOString() },
-        { merge: true },
-      ),
-      6000,
+      fs.collection(collectionName).doc(docId).set(payload, { merge: true }),
+      5000,
     );
   } catch (err) {
-    if (isQuotaError(err)) {
+    if (isQuotaError(err) || (err instanceof Error && err.message.startsWith('FIRESTORE_TIMEOUT_'))) {
       firestoreWriteQuotaTrippedUntil = Date.now() + 30 * 60 * 1000;
-      console.warn('[CloudStore] Firestore daily write quota exhausted; pausing cloud writes for 30m (local SQLite/disk remains active).');
+      console.warn('[CloudStore] Firestore write quota/timeout hit; R2 remains active for all writes.');
     } else {
       console.warn(`[CloudStore] Write ${collectionName}/${docId} failed:`, err instanceof Error ? err.message : String(err));
     }
@@ -107,12 +111,15 @@ export async function cloudWriteDoc(collectionName: string, docId: string, data:
 }
 
 export async function cloudDeleteDoc(collectionName: string, docId: string): Promise<void> {
+  if (isR2PersistenceActive()) {
+    await r2DeleteDoc(collectionName, docId);
+  }
   const fs = getCloudFirestore();
   if (!fs || Date.now() < firestoreWriteQuotaTrippedUntil) return;
   try {
-    await withFastTimeout(fs.collection(collectionName).doc(docId).delete(), 6000);
+    await withFastTimeout(fs.collection(collectionName).doc(docId).delete(), 5000);
   } catch (err) {
-    if (isQuotaError(err)) {
+    if (isQuotaError(err) || (err instanceof Error && err.message.startsWith('FIRESTORE_TIMEOUT_'))) {
       firestoreWriteQuotaTrippedUntil = Date.now() + 30 * 60 * 1000;
     }
     console.warn(`[CloudStore] Delete ${collectionName}/${docId} failed:`, err instanceof Error ? err.message : String(err));
@@ -120,15 +127,38 @@ export async function cloudDeleteDoc(collectionName: string, docId: string): Pro
 }
 
 export async function cloudReadCollection(collectionName: string): Promise<Array<{ id: string; data: Record<string, any> }>> {
-  const fs = getCloudFirestore();
-  if (!fs) return [];
-  try {
-    const snap = await fs.collection(collectionName).limit(200).get();
-    return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
-  } catch (err) {
-    console.warn(`[CloudStore] Read ${collectionName} failed:`, err instanceof Error ? err.message : String(err));
-    return [];
+  const [r2Items, fsItems] = await Promise.all([
+    isR2PersistenceActive() ? r2ReadCollection(collectionName) : Promise.resolve([]),
+    (async () => {
+      const fs = getCloudFirestore();
+      if (!fs) return [];
+      try {
+        const snap = await fs.collection(collectionName).limit(200).get();
+        return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
+      } catch (err) {
+        console.warn(`[CloudStore] Read ${collectionName} failed:`, err instanceof Error ? err.message : String(err));
+        return [];
+      }
+    })(),
+  ]);
+
+  const merged = new Map<string, { id: string; data: Record<string, any> }>();
+  for (const item of fsItems) {
+    merged.set(item.id, item);
   }
+  for (const item of r2Items) {
+    const existing = merged.get(item.id);
+    if (!existing) {
+      merged.set(item.id, item);
+    } else {
+      const r2Ts = String(item.data?._syncedAt || item.data?.updatedAt || '');
+      const fsTs = String(existing.data?._syncedAt || existing.data?.updatedAt || '');
+      if (r2Ts >= fsTs) {
+        merged.set(item.id, item);
+      }
+    }
+  }
+  return Array.from(merged.values());
 }
 
 // ============================================================================

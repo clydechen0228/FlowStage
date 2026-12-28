@@ -428,7 +428,95 @@ export async function hydrateProjectsFromCloud(): Promise<void> {
       try {
         const p = JSON.parse(data.payload) as StudioProject;
         if (p?.id && p?.title) {
-          stmt.run(p.id, p.title, JSON.stringify(p), p.createdAt || new Date().toISOString(), p.updatedAt || new Date().toISOString());
+          let dirty = false;
+          const artifacts = listProjectArtifacts(p.id);
+          if (artifacts.length > 0 && Array.isArray(p.storyboard)) {
+            const artMap = new Map(artifacts.map((a) => [a.id, a]));
+            for (let idx = 0; idx < p.storyboard.length; idx++) {
+              const shot = p.storyboard[idx];
+              // Relink newest persisted video take if missing or unlinked in stale project doc
+              const shotVideos = artifacts
+                .filter((a) => a.kind === 'video' && a.metadata && Number(a.metadata.shotIndex) === idx)
+                .sort((a, b) => {
+                  const aLive = a.sourceMode === 'live_ai' || a.sourceMode === 'uploaded' ? 1 : 0;
+                  const bLive = b.sourceMode === 'live_ai' || b.sourceMode === 'uploaded' ? 1 : 0;
+                  if (aLive !== bLive) return bLive - aLive;
+                  return String(b.createdAt).localeCompare(String(a.createdAt));
+                });
+              const bestVid = shotVideos[0];
+              const curArt = shot.activeTakeArtifactId ? artMap.get(shot.activeTakeArtifactId) : null;
+              if (
+                bestVid &&
+                (!curArt ||
+                  (curArt.sourceMode === 'local_studio' &&
+                    (bestVid.sourceMode === 'live_ai' || bestVid.sourceMode === 'uploaded')) ||
+                  (bestVid.sourceMode === curArt.sourceMode && bestVid.createdAt > curArt.createdAt))
+              ) {
+                shot.activeTakeArtifactId = bestVid.id;
+                if (!shot.takes.some((t) => t.artifactId === bestVid.id)) {
+                  shot.takes = [
+                    {
+                      id: `take_r2_${bestVid.id.slice(-8)}`,
+                      artifactId: bestVid.id,
+                      kind: 'video',
+                      route: shot.productionRoute,
+                      model: bestVid.model || 'gemini-omni-1.2-flash',
+                      sourceMode: bestVid.sourceMode,
+                      durationSec: bestVid.durationSec || shot.durationSec,
+                      createdAt: bestVid.createdAt,
+                    },
+                    ...shot.takes,
+                  ];
+                }
+                dirty = true;
+              }
+
+              // Relink newest persisted start keyframe if missing or upgrading from local_studio
+              const shotKfs = artifacts
+                .filter(
+                  (a) =>
+                    a.kind === 'image' &&
+                    a.metadata &&
+                    Number(a.metadata.shotIndex) === idx &&
+                    a.metadata.slot === 'start',
+                )
+                .sort((a, b) => {
+                  const aLive = a.sourceMode === 'live_ai' || a.sourceMode === 'uploaded' ? 1 : 0;
+                  const bLive = b.sourceMode === 'live_ai' || b.sourceMode === 'uploaded' ? 1 : 0;
+                  if (aLive !== bLive) return bLive - aLive;
+                  return String(b.createdAt).localeCompare(String(a.createdAt));
+                });
+              const bestKf = shotKfs[0];
+              const curKf = shot.startFrameArtifactId ? artMap.get(shot.startFrameArtifactId) : null;
+              if (
+                bestKf &&
+                (!curKf ||
+                  (curKf.sourceMode === 'local_studio' &&
+                    (bestKf.sourceMode === 'live_ai' || bestKf.sourceMode === 'uploaded')))
+              ) {
+                shot.startFrameArtifactId = bestKf.id;
+                dirty = true;
+              }
+            }
+          }
+
+          stmt.run(
+            p.id,
+            p.title,
+            JSON.stringify(p),
+            p.createdAt || new Date().toISOString(),
+            p.updatedAt || new Date().toISOString(),
+          );
+          if (dirty) {
+            console.log(`[CloudStore] Reconciled R2 media artifacts onto project ${p.id}; syncing updated project doc to R2.`);
+            void cloudWriteDoc('projects', p.id, {
+              id: p.id,
+              title: p.title,
+              payload: JSON.stringify(p),
+              createdAt: p.createdAt,
+              updatedAt: new Date().toISOString(),
+            });
+          }
         }
       } catch {
         // Ignore malformed cloud project doc
