@@ -1,17 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Bot, Clapperboard, Cpu, Film, Layers, LogIn, LogOut, PenTool, Plus, Sparkles, XCircle } from 'lucide-react';
+import { Bot, Clapperboard, Cpu, Film, Layers, LogIn, LogOut, PenTool, Plus, Sparkles, Users, XCircle } from 'lucide-react';
 import { apiRequest } from './api';
 import { auth, onAuthStateChanged, signInWithGoogle, signOutStudio, type User } from './firebaseClient';
-import type { AspectRatio, BatchJobState, MediaArtifactRecord, StudioProject } from './sharedProxy';
+import type { AspectRatio, BatchJobState, GlobalAssetRecord, MediaArtifactRecord, StudioProject } from './sharedProxy';
 import { ScreenwriterStage } from './components/ScreenwriterStage';
 import { DirectorStage } from './components/DirectorStage';
 import { ProductionStage } from './components/ProductionStage';
 import { CompositorStage } from './components/CompositorStage';
+import { GlobalAssetVault } from './components/GlobalAssetVault';
 import { ModelSettingsPage } from './components/ModelSettingsPage';
 import { AutoPilotModal } from './components/AutoPilotModal';
 
-type StageId = 'writer' | 'director' | 'production' | 'compositor' | 'models';
-const VALID_STAGES: StageId[] = ['writer', 'director', 'production', 'compositor', 'models'];
+type StageId = 'writer' | 'director' | 'production' | 'compositor' | 'assets' | 'models';
+const VALID_STAGES: StageId[] = ['writer', 'director', 'production', 'compositor', 'assets', 'models'];
 
 function readHashStage(): StageId {
   const h = window.location.hash.replace(/^#\/?/, '') as StageId;
@@ -37,6 +38,7 @@ export const App: React.FC = () => {
   const [projects, setProjects] = useState<Array<{ id: string; title: string; aspectRatio: AspectRatio }>>([]);
   const [project, setProject] = useState<StudioProject | null>(null);
   const [artifacts, setArtifacts] = useState<MediaArtifactRecord[]>([]);
+  const [globalAssets, setGlobalAssets] = useState<GlobalAssetRecord[]>([]);
   const [batch, setBatch] = useState<BatchJobState | null>(null);
   const [selectedShotIndex, setSelectedShotIndex] = useState(0);
   const [continuityReport, setContinuityReport] = useState('');
@@ -59,9 +61,18 @@ export const App: React.FC = () => {
     setBatch(data.batch || null);
   }, []);
 
+  const loadGlobalAssets = useCallback(async () => {
+    try {
+      const data = await apiRequest('/api/global-assets');
+      setGlobalAssets(data.items || []);
+    } catch {
+      // ignore initial load error
+    }
+  }, []);
+
   const bootstrap = useCallback(async () => {
     try {
-      const list = await apiRequest('/api/projects');
+      const [list] = await Promise.all([apiRequest('/api/projects'), loadGlobalAssets()]);
       setProjects(list.items || []);
       if (list.items?.[0]?.id) {
         await loadProjectDetail(list.items[0].id);
@@ -69,7 +80,7 @@ export const App: React.FC = () => {
     } catch (e) {
       setError((e as Error).message);
     }
-  }, [loadProjectDetail]);
+  }, [loadProjectDetail, loadGlobalAssets]);
 
   useEffect(() => {
     void bootstrap();
@@ -258,6 +269,16 @@ export const App: React.FC = () => {
             合成精剪
           </button>
           <button
+            id="nav-stage-assets"
+            role="tab"
+            aria-selected={stage === 'assets'}
+            className="stage-tab"
+            onClick={() => setStage('assets')}
+          >
+            <Users size={14} />
+            全局资产库{globalAssets.length ? ` (${globalAssets.length})` : ''}
+          </button>
+          <button
             id="nav-stage-models"
             role="tab"
             aria-selected={stage === 'models'}
@@ -308,11 +329,85 @@ export const App: React.FC = () => {
 
         {stage === 'models' ? (
           <ModelSettingsPage />
+        ) : stage === 'assets' ? (
+          <GlobalAssetVault
+            assets={globalAssets}
+            currentProject={project}
+            busy={busy}
+            onSaveAsset={(asset) =>
+              runAction('全局资产已永久保存到 Cloudflare R2 并同步所有关联剧集。', async () => {
+                const res = asset.id
+                  ? await apiRequest(`/api/global-assets/${encodeURIComponent(asset.id)}`, {
+                      method: 'PUT',
+                      body: JSON.stringify(asset),
+                    })
+                  : await apiRequest('/api/global-assets', {
+                      method: 'POST',
+                      body: JSON.stringify(asset),
+                    });
+                setGlobalAssets(res.items || []);
+                if (project) await loadProjectDetail(project.id);
+              })
+            }
+            onDeleteAsset={(id) =>
+              runAction('已从全局资产库删除该资产。', async () => {
+                const res = await apiRequest(`/api/global-assets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                setGlobalAssets(res.items || []);
+              })
+            }
+            onGeneratePortrait={(id) =>
+              runAction('', async () => {
+                const res = await apiRequest(`/api/global-assets/${encodeURIComponent(id)}/portrait`, {
+                  method: 'POST',
+                  body: JSON.stringify({ aspectRatio: project?.aspectRatio || '16:9' }),
+                });
+                setGlobalAssets(res.items || []);
+                if (project) await loadProjectDetail(project.id);
+                setToast(`全局定妆照已生成并同步至关联剧集（引擎：${res.model}）。`);
+              })
+            }
+            onCreateVariant={(parentId, variantLabel) =>
+              runAction('', async () => {
+                const res = await apiRequest(`/api/global-assets/${encodeURIComponent(parentId)}/variant`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    variantLabel,
+                    sourceEpisode: project ? `第${project.episodeNumber || 1}集演变` : '剧情演变',
+                  }),
+                });
+                setGlobalAssets(res.items || []);
+                setToast(`已增补剧情演变版「${variantLabel}」（自动锁脸继承母体定妆与声线），可微调服装/状态描述后点「生成全局定妆照」。`);
+              })
+            }
+            onImportFromCurrentProject={() =>
+              runAction('', async () => {
+                if (!project) return;
+                const res = await apiRequest(`/api/projects/${encodeURIComponent(project.id)}/global-assets/import`, {
+                  method: 'POST',
+                });
+                setGlobalAssets(res.assets || []);
+                setProject(res.project);
+                setToast(`已将当前剧集设定收录进全局资产库（新增 ${res.importedCount} 项，同步 ${res.updatedCount} 项）。`);
+              })
+            }
+            onBindToCurrentProject={(assetId) =>
+              runAction('已将该全局资产（含 R2 定妆照与固定声线）挂载到当前剧集！', async () => {
+                if (!project) return;
+                const res = await apiRequest(
+                  `/api/projects/${encodeURIComponent(project.id)}/global-assets/${encodeURIComponent(assetId)}/bind`,
+                  { method: 'POST' },
+                );
+                setProject(res.project);
+                setArtifacts(res.artifacts || []);
+              })
+            }
+          />
         ) : project ? (
           <>
             {stage === 'writer' && (
               <ScreenwriterStage
                 project={project}
+                globalAssets={globalAssets}
                 busy={busy}
                 onSaveProject={handleSaveProject}
                 onRunScreenwriter={() =>
@@ -347,6 +442,27 @@ export const App: React.FC = () => {
                     );
                   })
                 }
+                onImportToGlobalVault={() =>
+                  runAction('', async () => {
+                    const res = await apiRequest(`/api/projects/${encodeURIComponent(project.id)}/global-assets/import`, {
+                      method: 'POST',
+                    });
+                    setGlobalAssets(res.assets || []);
+                    setProject(res.project);
+                    setToast(`已收录进全局资产库（新增 ${res.importedCount} 项，同步 ${res.updatedCount} 项），跨集可直接复用！`);
+                  })
+                }
+                onBindGlobalAsset={(assetId) =>
+                  runAction('已从全局资产库引用到本集（自动同步 R2 定妆照与固定声线）！', async () => {
+                    const res = await apiRequest(
+                      `/api/projects/${encodeURIComponent(project.id)}/global-assets/${encodeURIComponent(assetId)}/bind`,
+                      { method: 'POST' },
+                    );
+                    setProject(res.project);
+                    setArtifacts(res.artifacts || []);
+                  })
+                }
+                onOpenGlobalVault={() => setStage('assets')}
                 onGenerateSeasonArc={() =>
                   runAction('', async () => {
                     const res = await apiRequest(`/api/projects/${project.id}/series/generate-arc`, {

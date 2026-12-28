@@ -18,12 +18,33 @@ export type CameraMotionId =
 
 export interface FlowIngredient {
   id: string;
+  globalAssetId?: string;
+  variantLabel?: string;
+  voiceId?: string;
   kind: 'character' | 'location' | 'prop' | 'style';
   name: string;
   summary: string;
   visualPrompt: string;
   continuityRules: string;
   artifactId?: string;
+}
+
+export interface GlobalAssetRecord {
+  id: string;
+  seriesId?: string;
+  seriesTitle?: string;
+  kind: 'character' | 'location' | 'prop' | 'style';
+  name: string;
+  variantLabel: string; // e.g. "基础定妆" / "第2集·战损版" / "官服换装版"
+  parentAssetId?: string; // If this is a story-state variant, links to the base character/prop so face stays locked!
+  voiceId?: string; // Locked Gemini/Chirp voice ID for characters across all episodes
+  summary: string;
+  visualPrompt: string;
+  continuityRules: string;
+  artifactId?: string;
+  sourceEpisode?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface StoryActBeat {

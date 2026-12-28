@@ -48,6 +48,16 @@ import {
 } from './orchestrator';
 import { MCP_SERVER_INFO, MCP_TOOLS, handleMcpJsonRpc } from './mcpServer';
 import { getExternalMcpUrl, probeExternalMcp, type ExternalMcpSlot } from './mcpClient';
+import {
+  bindGlobalAssetToProject,
+  createStoryVariantAsset,
+  deleteGlobalAsset,
+  generateGlobalAssetPortrait,
+  hydrateGlobalAssetsFromCloud,
+  importProjectIngredientsToVault,
+  listGlobalAssets,
+  saveGlobalAsset,
+} from './globalAssets';
 import { getAutoPilotRun, listAutoPilotRuns, startAutoPilotRun } from './agentDirector';
 
 export const app = express();
@@ -611,6 +621,73 @@ app.get('/api/agent/autopilot/:runId', (req, res) => {
   return res.json(run);
 });
 
+// ============================================================================
+// GLOBAL ASSET VAULT ROUTES (Cross-Episode Characters, Props, Locations & Story Variants)
+// ============================================================================
+app.get('/api/global-assets', (_req, res) => {
+  res.json({ items: listGlobalAssets() });
+});
+
+app.post('/api/global-assets', (req, res) => {
+  try {
+    const saved = saveGlobalAsset(req.body || {});
+    res.json({ asset: saved, items: listGlobalAssets() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'GLOBAL_ASSET_SAVE_FAILED' });
+  }
+});
+
+app.put('/api/global-assets/:id', (req, res) => {
+  try {
+    const saved = saveGlobalAsset({ ...(req.body || {}), id: req.params.id });
+    res.json({ asset: saved, items: listGlobalAssets() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'GLOBAL_ASSET_UPDATE_FAILED' });
+  }
+});
+
+app.delete('/api/global-assets/:id', (req, res) => {
+  deleteGlobalAsset(req.params.id);
+  res.json({ ok: true, items: listGlobalAssets() });
+});
+
+app.post('/api/global-assets/:id/variant', (req, res) => {
+  try {
+    const created = createStoryVariantAsset(req.params.id, req.body || {});
+    res.json({ asset: created, items: listGlobalAssets() });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'GLOBAL_ASSET_VARIANT_FAILED' });
+  }
+});
+
+app.post('/api/global-assets/:id/portrait', async (req, res) => {
+  try {
+    const aspectRatio = req.body?.aspectRatio === '9:16' ? '9:16' : '16:9';
+    const out = await generateGlobalAssetPortrait(req.params.id, aspectRatio);
+    res.json({ ...out, items: listGlobalAssets() });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'GLOBAL_ASSET_PORTRAIT_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/global-assets/import', (req, res) => {
+  try {
+    const out = importProjectIngredientsToVault(req.params.id);
+    res.json({ ...out, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'GLOBAL_ASSET_IMPORT_FAILED' });
+  }
+});
+
+app.post('/api/projects/:id/global-assets/:assetId/bind', (req, res) => {
+  try {
+    const project = bindGlobalAssetToProject(req.params.id, req.params.assetId);
+    res.json({ project, artifacts: listProjectArtifacts(req.params.id) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'GLOBAL_ASSET_BIND_FAILED' });
+  }
+});
+
 // Serve built SPA in production
 const distDir = path.resolve(process.cwd(), 'dist');
 if (existsSync(distDir)) {
@@ -626,7 +703,11 @@ const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
 if (process.env.NODE_ENV !== 'test') {
   (async () => {
-    await Promise.all([hydrateModelsAndSkillsFromCloud(), hydrateMediaMetadataFromCloud()]);
+    await Promise.all([
+      hydrateModelsAndSkillsFromCloud(),
+      hydrateMediaMetadataFromCloud(),
+      hydrateGlobalAssetsFromCloud(),
+    ]);
     await hydrateProjectsFromCloud();
   })()
     .catch((err) => console.warn('[CloudStore] Startup hydrate skipped:', err instanceof Error ? err.message : String(err)))

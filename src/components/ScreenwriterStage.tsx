@@ -6,6 +6,7 @@ import {
   type FilmGenre,
   type FilmPacing,
   type FlowIngredient,
+  type GlobalAssetRecord,
   type StudioProject,
 } from '../sharedProxy';
 
@@ -26,20 +27,28 @@ const KIND_LABELS: Record<FlowIngredient['kind'], string> = {
 
 export const ScreenwriterStage: React.FC<{
   project: StudioProject;
+  globalAssets: GlobalAssetRecord[];
   busy: boolean;
   onSaveProject: (next: StudioProject) => Promise<void>;
   onRunScreenwriter: () => Promise<void>;
   onGenerateIngredientImage: (ingredientId: string) => Promise<void>;
   onGenerateAllIngredients: () => Promise<void>;
+  onImportToGlobalVault: () => Promise<void>;
+  onBindGlobalAsset: (assetId: string) => Promise<void>;
+  onOpenGlobalVault: () => void;
   onGenerateSeasonArc: () => Promise<void>;
   onNextStage: () => void;
 }> = ({
   project,
+  globalAssets,
   busy,
   onSaveProject,
   onRunScreenwriter,
   onGenerateIngredientImage,
   onGenerateAllIngredients,
+  onImportToGlobalVault,
+  onBindGlobalAsset,
+  onOpenGlobalVault,
   onGenerateSeasonArc,
   onNextStage,
 }) => {
@@ -318,6 +327,25 @@ export const ScreenwriterStage: React.FC<{
             </div>
             <div className="row-wrap">
               <button
+                id="btn-import-to-vault"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={busy || !project.screenplay.ingredients.length}
+                onClick={() => void onImportToGlobalVault()}
+              >
+                <Save size={14} />
+                收录进全局库
+              </button>
+              <button
+                id="btn-open-vault"
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={onOpenGlobalVault}
+              >
+                <Users size={14} />
+                打开全局库 ({globalAssets.length})
+              </button>
+              <button
                 id="btn-lock-all-ingredients"
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -333,6 +361,33 @@ export const ScreenwriterStage: React.FC<{
               </button>
             </div>
           </div>
+
+          {globalAssets.length > 0 && (
+            <div className="panel-inset stack-xs">
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                从全局资产库一键引用到本集（已锁定 R2 定妆照与固定声线，点击即挂载）：
+              </span>
+              <div className="row-wrap" style={{ gap: 6 }}>
+                {globalAssets.map((ga) => {
+                  const bound = project.screenplay.ingredients.some((i) => i.globalAssetId === ga.id);
+                  return (
+                    <button
+                      key={ga.id}
+                      type="button"
+                      className={`btn btn-sm ${bound ? 'btn-primary' : 'btn-secondary'}`}
+                      style={{ padding: '3px 10px', fontSize: 11.5 }}
+                      disabled={busy}
+                      onClick={() => void onBindGlobalAsset(ga.id)}
+                    >
+                      {bound ? '✓ ' : '+ '}
+                      {ga.name}
+                      {ga.variantLabel && ga.variantLabel !== '基础定妆' ? ` · ${ga.variantLabel}` : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="grid-2">
             {project.screenplay.ingredients.map((ing, idx) => (
