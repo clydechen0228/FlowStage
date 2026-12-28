@@ -725,15 +725,18 @@ export function createNewProject(input: {
     },
     storyboard: [],
     audio: {
-      voiceId: 'Aoede',
-      voiceStyle: '温暖电影旁白',
-      voiceMode: 'continuous',
+      voiceId: 'Charon',
+      voiceStyle: '沉稳电影旁白',
+      voiceMode: 'multi_cast',
+      narrationMixMode: 'balanced',
+      videoAudioVolume: 1.0,
       voiceVolume: 1.0,
-      bgmVolume: 0.25,
+      bgmVolume: 0.45,
       autoDucking: true,
       burnSubtitles: true,
-      musicMode: 'procedural',
+      musicMode: 'lyria',
       musicMood: 'cinematic',
+      musicLengthMode: 'full',
       musicPrompt: 'Cinematic warm chamber strings and gentle piano motif',
     },
     runs: [],
@@ -1807,11 +1810,12 @@ export async function generateProjectNarration(
   project.audio.measuredNarrationSec = durationSec;
   project.audio.srtSubtitles = srt;
 
-  if (autoFitTimeline && sourceMode === 'live_ai' && project.storyboard.length > 0) {
-    // Proportionally align shot durations to spoken character count over measured TTS duration
+  const currentPlannedSec = project.storyboard.reduce((a, s) => a + (s.durationSec || 5), 0);
+  if ((autoFitTimeline || durationSec > currentPlannedSec + 0.5) && sourceMode === 'live_ai' && project.storyboard.length > 0) {
+    // Proportionally align shot durations to spoken character count over measured TTS duration so narration never cuts off
     const weights = project.storyboard.map((s) => Math.max(4, Array.from(s.spokenVoiceover || '').length));
     const sumW = weights.reduce((a, b) => a + b, 0);
-    const totalTarget = Math.max(project.storyboard.length * 3, Math.ceil(durationSec));
+    const totalTarget = Math.max(currentPlannedSec, Math.ceil(durationSec + 1));
     project.storyboard = project.storyboard.map((s, i) => ({
       ...s,
       durationSec: Math.max(3, Math.round((totalTarget * weights[i]) / sumW)),
@@ -2011,20 +2015,48 @@ export async function composeProjectMasterVideo(
 
   const narrationMedia = project.audio.narrationArtifactId ? await ensureMediaBytes(project.audio.narrationArtifactId) : null;
   const bgmMedia = project.audio.musicArtifactId ? await ensureMediaBytes(project.audio.musicArtifactId) : null;
+
+  // Never chop off active narration or subtitles: if measured narration is longer than the storyboard,
+  // automatically extend shot durations proportionally so the entire spoken script finishes cleanly!
+  const mixMode = project.audio.narrationMixMode || 'balanced';
+  const measuredNarrationDur = Number(project.audio.measuredNarrationSec || narrationMedia?.record.durationSec || 0);
+  const currentVideoTotal = project.storyboard.reduce((a, s) => a + (s.durationSec || 5), 0);
+  let shotsForRender = project.storyboard;
+  if (mixMode !== 'video_first' && narrationMedia && measuredNarrationDur > currentVideoTotal + 0.5) {
+    const weights = project.storyboard.map((s) => Math.max(4, Array.from(s.spokenVoiceover || '').length));
+    const sumW = weights.reduce((a, b) => a + b, 0);
+    const targetTotal = Math.ceil(measuredNarrationDur + 1);
+    shotsForRender = project.storyboard.map((s, i) => ({
+      ...s,
+      durationSec: Math.max(4, Math.min(25, Math.round((targetTotal * weights[i]) / sumW))),
+    }));
+    // Ensure sum is at least targetTotal so the final sentence isn't clipped by rounding
+    const adjustedSum = shotsForRender.reduce((a, s) => a + s.durationSec, 0);
+    if (adjustedSum < targetTotal && shotsForRender.length > 0) {
+      shotsForRender[shotsForRender.length - 1] = {
+        ...shotsForRender[shotsForRender.length - 1],
+        durationSec: Math.min(25, shotsForRender[shotsForRender.length - 1].durationSec + (targetTotal - adjustedSum)),
+      };
+    }
+    project.storyboard = shotsForRender;
+    project = saveProject(project);
+    shotsForRender = project.storyboard;
+  }
+
   const srtText =
-    project.audio.narrationMixMode === 'video_first'
-      ? buildSrtFromStoryboardShots(project.storyboard)
-      : project.audio.srtSubtitles || buildSrtFromStoryboardShots(project.storyboard);
+    mixMode === 'video_first'
+      ? buildSrtFromStoryboardShots(shotsForRender)
+      : project.audio.srtSubtitles || buildSrtFromStoryboardShots(shotsForRender);
 
   const rendered = await composeMasterTimelineMp4({
-    shots: project.storyboard,
+    shots: shotsForRender,
     materials: materials.map((m) => ({ bytes: m.bytes, mimeType: m.mimeType })),
     aspectRatio: project.aspectRatio,
     narrationBytes: narrationMedia?.bytes,
     bgmBytes: bgmMedia?.bytes,
     srtText,
     videoAudioVolume: project.audio.videoAudioVolume ?? 1.0,
-    narrationMixMode: project.audio.narrationMixMode || 'balanced',
+    narrationMixMode: mixMode,
     burnSubtitles: project.audio.burnSubtitles,
     voiceVolume: project.audio.voiceVolume,
     bgmVolume: project.audio.bgmVolume,

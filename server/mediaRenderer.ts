@@ -641,12 +641,58 @@ export async function synthesizeProceduralScoreMp3(mood: MusicMoodId, durationSe
   }
 }
 
+export function wrapSubtitleLine(text: string, maxChars = 20): string {
+  const cleaned = (text || '').replace(/\r/g, '').trim();
+  if (!cleaned) return '';
+  const resultLines: string[] = [];
+  for (const rawLine of cleaned.split('\n')) {
+    const chars = Array.from(rawLine.trim());
+    if (chars.length <= maxChars) {
+      if (chars.length) resultLines.push(chars.join(''));
+      continue;
+    }
+    let rest = chars.join('');
+    while (Array.from(rest).length > maxChars) {
+      const arr = Array.from(rest);
+      const target = Math.min(maxChars, Math.ceil(arr.length / Math.ceil(arr.length / maxChars)));
+      let splitAt = -1;
+      for (let i = Math.min(maxChars, arr.length - 1); i >= Math.max(8, target - 5); i--) {
+        if (/[，,、；;：:。！？!? ]/.test(arr[i])) {
+          splitAt = i + 1;
+          break;
+        }
+      }
+      if (splitAt <= 0) splitAt = target;
+      resultLines.push(arr.slice(0, splitAt).join('').trim());
+      rest = arr.slice(splitAt).join('').trim();
+    }
+    if (rest) resultLines.push(rest);
+  }
+  return resultLines.join('\n');
+}
+
+export function wrapSrtForBurnIn(srtText: string, aspectRatio: AspectRatio): string {
+  const maxChars = aspectRatio === '9:16' ? 13 : 20;
+  const blocks = (srtText || '').replace(/\r/g, '').trim().split(/\n{2,}/);
+  return (
+    blocks
+      .map((block) => {
+        const lines = block.split('\n');
+        if (lines.length < 3) return block;
+        const header = lines.slice(0, 2);
+        const body = wrapSubtitleLine(lines.slice(2).join('\n'), maxChars);
+        return [...header, body].join('\n');
+      })
+      .join('\n\n') + '\n'
+  );
+}
+
 export function buildSrtFromSentences(script: string, totalSeconds: number): string {
   const sentences =
     script
-      .match(/[^。！？.!?\n]+[。！？.!?]?/gu)
+      .match(/[^。！？.!?\n]+[。！？.!?]+[”’」』"'》】）)]*|[^。！？.!?\n]+/gu)
       ?.map((s) => s.trim())
-      .filter(Boolean) || [script.trim() || '…'];
+      .filter((s) => s.replace(/[”’」』"'》】）)\s]/g, '').length > 0) || [script.trim() || '…'];
   const totalWeight = Math.max(1, sentences.reduce((sum, s) => sum + Array.from(s).length, 0));
   let cursor = 0;
   const stamp = (sec: number) => {
@@ -1003,7 +1049,7 @@ export async function composeMasterTimelineMp4(input: {
     let srtFile: string | null = null;
     if (input.burnSubtitles && input.srtText?.trim()) {
       srtFile = path.join(work, 'subs.srt');
-      await writeFile(srtFile, input.srtText.trim() + '\n');
+      await writeFile(srtFile, wrapSrtForBurnIn(input.srtText, input.aspectRatio));
     }
 
     const finalPath = path.join(work, 'master.mp4');
@@ -1058,7 +1104,7 @@ export async function composeMasterTimelineMp4(input: {
       const withSubs = [
         ...baseArgs,
         '-vf',
-        `subtitles='${escapedSrt}':fontsdir='${fontsDir}':force_style='FontName=${subFont},FontSize=18,PrimaryColour=&H00F8FAFC,OutlineColour=&H000D1117,BorderStyle=3,Outline=1.6,Shadow=0,MarginV=28'`,
+        `subtitles='${escapedSrt}':fontsdir='${fontsDir}':force_style='FontName=${subFont},FontSize=15,PrimaryColour=&H00F8FAFC,OutlineColour=&H000D1117,BorderStyle=3,Outline=1.4,Shadow=0,MarginL=36,MarginR=36,MarginV=24,WrapStyle=2'`,
         '-c:v',
         'libx264',
         '-preset',
